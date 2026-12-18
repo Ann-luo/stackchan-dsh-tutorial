@@ -19,14 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-party components retain their own licenses:
-
-- Files under `src/stackchan_mcp/` are modifications of
-  kisaragi-mochi/stackchan-mcp (MIT). See `licenses/stackchan-mcp-LICENSE.txt`
-  and `licenses/stackchan-mcp-LICENSE-THIRD-PARTY.txt`. The upstream firmware
-  links GPL-3.0 SCServo SDK code; no firmware binary is included here.
-- DeepSeek Harness, M5Stack StackChan, xiaozhi-esp32, and the ASR/TTS
-  providers are separate projects/services with their own terms.
