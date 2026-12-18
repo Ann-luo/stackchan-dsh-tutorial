@@ -257,7 +257,7 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
   }
   ```
 - 短促噪声会被过滤：ASR 结果去掉标点后只有 1–2 个字且全是「嗯/哦/啊/哇/呜/诶/哎/哈/喂…」这类语气词时，`auto_voice.py` 不会把它送进角色会话，而是记日志后继续听（单句录音和连续听都生效）。注意它只挡纯短语气词，噪声若被识别成更长的乱句仍可能通过。
-- 连续听等待设备音频超过 `stall_s`（默认 2 秒）时不再结束主动听：`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重试；只有设备主动发 `listen.stop`（点屏）才算抢占并结束。
+- 连续听等待设备音频超过 `stall_s`（默认 2 秒）时不再结束主动听：`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重试；只有主动听期间正常收帧时的设备 `listen.stop`（点屏）才算抢占并结束（网关自己发出的 `listen.stop` 回显、固件 30 秒 listening 超时会被忽略）。
 - 长回复保护：`/pcm` 返回只代表音频帧已发完，设备可能还在播放；固件在开始新的聆听时清空解码队列，所以 `auto_voice.py` 在短回复后保持 0.6 秒间隔，回复长于 4 秒时按音频时长多等最多 1.8 秒（例如 10 秒回复约等 2.4 秒）。
 - 仍存在的小毛病：说话中途停顿超过 0.9 秒可能提前收尾；长回复若遇到固件长播放卡顿仍可能断音（等待时间已尽量放宽）。想改停顿可先把 `silence_ms` 调到 1200–1500 试；见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 

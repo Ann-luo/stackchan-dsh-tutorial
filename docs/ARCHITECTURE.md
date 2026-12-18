@@ -88,6 +88,7 @@
 - **回声/回显处理**：
   - 固件在收到服务端 `listen.start` 进入监听时，会再回发一个 `listen.start` 回显；网关不会把这个回显当作“用户抢麦”；
   - 用户监听中点屏时，固件发的是 `listen.stop`；网关据此中断 hands-free 并释放录音槽；
+  - 设备会回显服务端的 `listen.stop`，且固件 listening 满 30 秒会自动 `StopListening`；网关会忽略这两种假停听，只有主动听期间正常收帧时的设备 `listen.stop` 才按点屏抢占结束。stall 重试时网关不发 `listen.stop`，避免触发回显；
 - VAD 参数热读 `hands_free_tuning.json`；当前默认见 README，设计目标是在灵敏度和抗噪之间偏向“先听得见”（阈值 350、连续 2 帧、静音 900ms）。
 
 ### 4.3 语音口令兜底

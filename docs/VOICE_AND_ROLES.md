@@ -115,7 +115,7 @@
 ### 5.1 噪声过滤与长回复保护（`auto_voice.py`）
 
 - **短语气词过滤**：ASR 文本去掉标点后只有 1–2 个字且全是「嗯/哦/啊/哇/呜/诶/哎/哈/喂…」这类纯语气词时，不提交给角色会话，只记 `ignored short interjection`；单句点屏和连续听都生效。正常句子不受影响（如「嗯，知道了。」「可能进不去。」），超过 2 字的重复语气词（如「哦哦哦哦哦」）也不会被拦。
-- **stall 重试**：网关判断 `reason=="stalled"`（默认 `stall_s=2.0` 秒没收到设备音频）时不置 `interrupted`，不结束主动听；`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重新请求监听。只有设备 `listen.stop`（点屏抢占）才置 `interrupted` 并结束主动听。
+- **stall 重试**：网关判断 `reason=="stalled"`（默认 `stall_s=2.0` 秒没收到设备音频）时不置 `interrupted`，不结束主动听；`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重新请求监听。只有主动听期间正常收帧时的设备 `listen.stop` 才按点屏抢占结束；网关自己发出的 `listen.stop` 回显、以及固件 30 秒 listening 超时都会被忽略。stall 重试不会发 `listen.stop`。
 - **长回复播放保护**：`/pcm` 返回时音频帧只是发完，设备可能还在播；下一轮 `listen.start` 会清空设备解码队列。`_hands_free_post_playback_delay_s()` 对 4 秒以内的回复保持 `STACKCHAN_HANDS_FREE_POST_PLAYBACK_DELAY_S`（默认 0.6 秒），超过 4 秒的部分每多 1 秒多等 0.3 秒，最多 +1.8 秒（10 秒音频约等 2.4 秒）。如果觉得接话太慢可以调小基础值，但长回复尾部被切的风险会上升。
 - 固件长播放可能自身卡顿（音频任务超时）；若加等待后仍断音，需要改固件或把长回复分段播放，而不是继续加等待。
 

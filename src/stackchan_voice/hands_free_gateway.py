@@ -54,6 +54,43 @@ DEFAULT_PRE_ROLL_FRAMES = 5
 DEFAULT_STALL_SECONDS = 2.0
 DEFAULT_TUNING_FILE = "/root/workspace/tools/stackchan-mcp/hands_free_tuning.json"
 OWNER = "hands_free"
+DEVICE_LISTEN_TIMEOUT_S = 30.0
+DEVICE_LISTEN_TIMEOUT_MARGIN_S = 2.0
+DEVICE_STOP_ECHO_MAX_FRAMES = 2
+_device_listening_since: float | None = None
+_device_listening_session: str | None = None
+
+
+def _device_stop_is_takeover(
+    *,
+    frames: int,
+    listening_since: float | None,
+    now: float,
+) -> bool:
+    """Whether an inbound device listen.stop is a real screen-tap takeover.
+
+    Two device-originated stops look exactly like a tap on the wire and must
+    not end hands-free listening:
+
+    * the firmware echoes the server-driven ``listen.stop`` we send at the
+      end of a capture; the echo often lands ~50ms later, in the next
+      capture (which has no audio frames yet);
+    * the StackChan firmware stops listening by itself after 30 seconds in
+      ``kDeviceStateListening`` (``PollTouchpad`` -> ``StopListening`` ->
+      ``SendStopListening``).
+
+    A real tap happens while the microphone is actually streaming frames, so
+    require a few frames and guard against the 30s firmware timeout.
+    """
+    if frames < DEVICE_STOP_ECHO_MAX_FRAMES:
+        return False
+    if (
+        listening_since is not None
+        and now - listening_since
+        >= DEVICE_LISTEN_TIMEOUT_S - DEVICE_LISTEN_TIMEOUT_MARGIN_S
+    ):
+        return False
+    return True
 
 
 def _log(event: str, **fields: Any) -> None:
@@ -306,6 +343,7 @@ async def _listen_until_silence(
     onset_frames: int,
     stall_seconds: float,
 ) -> dict[str, Any]:
+    global _device_listening_since, _device_listening_session
     esp32 = getattr(gateway, "esp32", None)
     if esp32 is None:
         raise RuntimeError("gateway has no ESP32 manager")
@@ -351,18 +389,47 @@ async def _listen_until_silence(
             buffer_frames=False,
         )
         listen_started = False
+        loop = asyncio.get_running_loop()
         try:
+            started_at = loop.time()
             await esp32.send_listen_state("start", mode="manual")
             listen_started = True
+            if (
+                _device_listening_since is None
+                or _device_listening_session != session_id
+            ):
+                _device_listening_since = started_at
+                _device_listening_session = session_id
             await asyncio.sleep(0.05)
-            loop = asyncio.get_running_loop()
-            started_at = loop.time()
             while not vad.done.is_set():
                 now = loop.time()
                 if consume_recording_interrupt(OWNER):
-                    vad.stop_reason = "device-stop"
-                    vad.interrupted = True
-                    break
+                    if _device_stop_is_takeover(
+                        frames=vad.frames,
+                        listening_since=_device_listening_since,
+                        now=now,
+                    ):
+                        vad.stop_reason = "device-stop"
+                        vad.interrupted = True
+                        _device_listening_since = None
+                        _device_listening_session = None
+                        break
+                    timed_out = (
+                        _device_listening_since is not None
+                        and now - _device_listening_since
+                        >= DEVICE_LISTEN_TIMEOUT_S
+                        - DEVICE_LISTEN_TIMEOUT_MARGIN_S
+                    )
+                    if timed_out:
+                        # The firmware's 30s listening timeout leaves it idle.
+                        _device_listening_since = None
+                        _device_listening_session = None
+                    _log(
+                        "device-stop-ignored",
+                        frames=vad.frames,
+                        elapsed_ms=round((now - started_at) * 1000),
+                        reason="firmware-timeout" if timed_out else "echo",
+                    )
                 if time.monotonic() - vad.last_frame_at >= stall_seconds:
                     vad.stop_reason = "stalled"
                     break
@@ -411,11 +478,21 @@ async def _listen_until_silence(
             return result
         finally:
             if listen_started:
-                try:
-                    await asyncio.shield(esp32.send_listen_state("stop"))
-                except Exception as exc:
-                    logger.warning("hands-free listen.stop failed: %s", exc)
-                    _log("listen-stop-failed", error=str(exc))
+                if vad.stop_reason == "stalled":
+                    # Keep the device in listening across a missing-audio
+                    # stall. Sending stop here flips the firmware to Idle and
+                    # a delayed stop echo can then be mistaken for a tap;
+                    # leaving it listening lets the retry start streaming as
+                    # soon as the audio pipeline recovers.
+                    _log("listen-stop-skipped", reason="stalled")
+                else:
+                    try:
+                        await asyncio.shield(esp32.send_listen_state("stop"))
+                        _device_listening_since = None
+                        _device_listening_session = None
+                    except Exception as exc:
+                        logger.warning("hands-free listen.stop failed: %s", exc)
+                        _log("listen-stop-failed", error=str(exc))
             stop_recording_if_owner(OWNER)
 
 

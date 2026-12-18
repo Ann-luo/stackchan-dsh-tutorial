@@ -7,6 +7,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
@@ -187,22 +188,52 @@ def _run() -> int:
     ) is False
     passed += 1
 
-    # A missing-audio stall is retryable; only an explicit device listen.stop
-    # (screen tap) is treated as a microphone takeover that ends hands-free.
+    # Firmware echoes of our own listen.stop (next capture just opened, no
+    # frames yet) and the firmware's 30s listening auto-stop are not user
+    # takeovers; a real tap while audio frames are streaming still is.
+    assert gw._device_stop_is_takeover(
+        frames=0, listening_since=None, now=1.0
+    ) is False
+    assert gw._device_stop_is_takeover(
+        frames=1, listening_since=None, now=1.0
+    ) is False
+    assert gw._device_stop_is_takeover(
+        frames=498, listening_since=0.0, now=30.1
+    ) is False
+    assert gw._device_stop_is_takeover(
+        frames=5, listening_since=None, now=1.0
+    ) is True
+    assert gw._device_stop_is_takeover(
+        frames=5, listening_since=0.0, now=2.0
+    ) is True
+    passed += 1
+
+    # A missing-audio stall is retryable; only a real device listen.stop
+    # (screen tap with streaming frames) ends hands-free. A stall must not
+    # send listen.stop, so the firmware can resume streaming into the retry.
     class FakeConnection:
         session_id = "test-session"
 
     class FakeEsp32:
-        connection = FakeConnection()
+        def __init__(self):
+            self.connection = FakeConnection()
+            self.calls = []
+            self.frame_hook = None
+            self.feed_frames = False
 
         def listen_lock_for(self, _device_id):
             return asyncio.Lock()
 
         async def send_listen_state(self, state, mode=None):
+            self.calls.append(state)
+            if state == "start" and self.feed_frames and self.frame_hook:
+                for _ in range(5):
+                    self.frame_hook(b"frame")
             return None
 
     class FakeGateway:
-        esp32 = FakeEsp32()
+        def __init__(self):
+            self.esp32 = FakeEsp32()
 
     class DummyCaptureLock:
         async def __aenter__(self):
@@ -216,15 +247,29 @@ def _run() -> int:
     old_stop_recording = gw.stop_recording_if_owner
     old_capture_lock = gw.capture_lock
     old_consume = gw.consume_recording_interrupt
+    old_decoder = gw.StreamingOpusDecoder
+    old_listening_since = gw._device_listening_since
+    old_listening_session = gw._device_listening_session
     try:
+        gw.StreamingOpusDecoder = FakeDecoder
         gw.is_recording = lambda: False
-        gw.start_recording = lambda *args, **kwargs: None
+        holder = {}
+
+        def fake_start_recording(*args, **kwargs):
+            holder["hook"] = kwargs.get("frame_hook")
+            if "gateway" in holder:
+                holder["gateway"].esp32.frame_hook = holder["hook"]
+
+        gw.start_recording = fake_start_recording
         gw.stop_recording_if_owner = lambda *args, **kwargs: None
         gw.capture_lock = lambda: DummyCaptureLock()
         gw.consume_recording_interrupt = lambda owner: False
+        gw._device_listening_since = None
+        gateway = FakeGateway()
+        holder["gateway"] = gateway
         stalled = asyncio.run(
             gw._listen_until_silence(
-                FakeGateway(),
+                gateway,
                 wait_ms=12000,
                 max_speech_ms=15000,
                 silence_ms=900,
@@ -239,11 +284,68 @@ def _run() -> int:
         assert stalled["reason"] == "stalled", stalled
         assert stalled["interrupted"] is False, stalled
         assert stalled["speech"] is False, stalled
+        assert "stop" not in gateway.esp32.calls, gateway.esp32.calls
 
-        gw.consume_recording_interrupt = lambda owner: True
+        # A stop echo with no audio frames is ignored (stall, not takeover).
+        gateway.esp32.calls.clear()
+        gw._device_listening_since = None
+        remaining = {"count": 1}
+
+        def one_shot_interrupt(owner):
+            if remaining["count"] > 0:
+                remaining["count"] -= 1
+                return True
+            return False
+
+        gw.consume_recording_interrupt = one_shot_interrupt
+        echo = asyncio.run(
+            gw._listen_until_silence(
+                gateway,
+                wait_ms=12000,
+                max_speech_ms=15000,
+                silence_ms=900,
+                rms_threshold=350,
+                voiced_threshold=350,
+                pre_roll_frames=5,
+                min_voiced_ms=120,
+                onset_frames=2,
+                stall_seconds=0.05,
+            )
+        )
+        assert echo["reason"] == "stalled", echo
+        assert echo["interrupted"] is False, echo
+
+        # The firmware's 30s listening timeout is ignored too.
+        gateway.esp32.calls.clear()
+        gateway.esp32.feed_frames = True
+        gw._device_listening_since = time.monotonic() - 29.0
+        remaining["count"] = 1
+        timed_out = asyncio.run(
+            gw._listen_until_silence(
+                gateway,
+                wait_ms=12000,
+                max_speech_ms=15000,
+                silence_ms=900,
+                rms_threshold=350,
+                voiced_threshold=350,
+                pre_roll_frames=5,
+                min_voiced_ms=120,
+                onset_frames=2,
+                stall_seconds=0.05,
+            )
+        )
+        assert timed_out["reason"] == "stalled", timed_out
+        assert timed_out["interrupted"] is False, timed_out
+        assert timed_out["frames"] >= 2, timed_out
+
+        # A real tap while frames are streaming still takes over.
+        gateway.esp32.calls.clear()
+        gateway.esp32.feed_frames = True
+        gw._device_listening_since = None
+        remaining["count"] = 1
         taken = asyncio.run(
             gw._listen_until_silence(
-                FakeGateway(),
+                gateway,
                 wait_ms=12000,
                 max_speech_ms=15000,
                 silence_ms=900,
@@ -257,12 +359,16 @@ def _run() -> int:
         )
         assert taken["reason"] == "device-stop", taken
         assert taken["interrupted"] is True, taken
+        assert "stop" in gateway.esp32.calls, gateway.esp32.calls
     finally:
         gw.is_recording = old_is_recording
         gw.start_recording = old_start_recording
         gw.stop_recording_if_owner = old_stop_recording
         gw.capture_lock = old_capture_lock
         gw.consume_recording_interrupt = old_consume
+        gw.StreamingOpusDecoder = old_decoder
+        gw._device_listening_since = old_listening_since
+        gw._device_listening_session = old_listening_session
     passed += 1
 
     print(f"{passed} passed, 0 failed")

@@ -9,6 +9,7 @@
 - 现象：说/打字开启主动听后立刻停；
 - 原因：网关下发 `listen.start` 后，设备进入监听会回发一个 `listen.start` 回显；早期实现把任何设备 `listen.start` 都当成“用户点屏抢麦”；
 - 修复/现状：`esp32_client.py` 在连续听占用录音槽时忽略 `listen.start` 回显；只有设备主动发 `listen.stop`（监听中点屏）才请求中断并释放麦克风；
+- 补充：设备在监听中回发的 `listen.stop` 也可能是网关自己的回显；只有当前采集已收到音频帧且不是固件 30 秒超时的 `listen.stop` 才按点屏抢占处理（见 1.6）；
 - 若复现：查看网关日志是否出现 `device-driven listen.start interrupted hands-free` 之类的旧日志，确认代码版本。
 
 ### 1.2 说完一句话它不收尾，12 秒后重新开录
@@ -41,7 +42,8 @@
 - 现象：角色回复较长（例如 10 秒左右）时声音中断；之后 `auto-voice.log` 出现 `hands_free stopped: microphone was taken over (stalled)`，主动听在用户关闭前就结束了；
 - 原因一：网关 `/pcm` 返回时只代表 171 帧等音频已按实时节奏发完，不代表设备已经播完；固件在重新开始聆听时会调用 `EnableVoiceProcessing(true)` → `ResetDecoder()` 清空播放队列，如果马上发 `listen.start`，可能切掉长回复尾部；
 - 原因二：旧逻辑把 `stall`（2 秒收不到设备音频帧）也置为 `interrupted=true`，`auto_voice` 把它当成“麦克风被抢”，直接结束整段主动听；
-- 修复/现状：`hands_free_gateway.py` 的 `stalled` 不再置 `interrupted`，只有设备 `listen.stop`（监听中点屏）才结束主动听；`auto_voice.py` 收到 `reason=="stalled"` 后等待 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）再试；长于 4 秒的回复播放后按音频时长追加等待（最多 +1.8 秒）；
+- 原因三：设备会回显网关发出的 `listen.stop`（约 50ms 后到达），以及固件 listening 满 30 秒会自行 `StopListening` 并回发 `listen.stop`；旧逻辑把这两种也当成用户点屏抢占，直接结束主动听；
+- 修复/现状：`hands_free_gateway.py` 忽略少于 2 帧的回显停听和临近 30 秒的固件超时停听；stall 收尾不再发 `listen.stop`，保持设备 listening 等下一次重试；真正流帧时用户点屏仍会抢占。`auto_voice.py` 收到 `reason=="stalled"` 后等待 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）再试；长于 4 秒的回复播放后按音频时长追加等待（最多 +1.8 秒）；
 - 说明：固件长播放本身可能卡顿（固件注释也提到长播放时音频任务超时）；若仍断音，需要分段播放或改固件，不能只靠加等待解决；
 - 如果打字/语音关闭时只听到一句很短的「好，关了。」：说明主动听在关闭请求前已经因 `stalled` 结束了，这是关闭确认句，不是长回复续播；现在 stall 会自动重试，应不会再提前结束。
 
@@ -159,7 +161,7 @@
 
 - 无字幕；
 - 1–2 字纯语气词（「哇」「哦」等）已过滤；更长的噪声乱句仍可能通过（未上本地 VAD 模型）；
-- 长回复在固件长播放卡顿时仍可能断音；等待时间已加长，未完全根治；
+- 长回复在固件长播放卡顿时仍可能断音；等待时间已加长，未完全根治。长回复后的 0 帧卡顿属于设备侧音频链路问题，网关现在保留 stall 重试并在设备恢复后继续收帧，不会因回显/30 秒超时误结束；固件卡顿本身未根治；
 - 说话停顿超过 0.9 秒可能提前收尾；
 - 同一时间只服务一个当前接管角色；
 - 依赖主机常开（手机/电脑）；主机重启后设备需要重新连网关；
