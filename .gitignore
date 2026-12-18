@@ -1,0 +1,22 @@
+# secrets and local state
+*.env
+secrets/
+token
+.token
+voice_state.json
+logs/
+*.log
+*.jsonl
+
+# Python / Node
+__pycache__/
+*.pyc
+.venv/
+venv/
+node_modules/
+
+# local build outputs / model caches
+avatar-cute/
+*.rgb565
+*.bin
+*.zip

@@ -1,0 +1,42 @@
+{
+  "name": "local-stackchan-takeover",
+  "version": "0.3.5",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "description": "StackChan takeover switch, current-conversation routing, robot tool control and typed hands-free listening commands.",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "机器人接管",
+      "en": "Takeover"
+    },
+    "icon": "robot",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "toggle-takeover",
+          "label": {
+            "zh": "机器人接管",
+            "en": "Takeover"
+          },
+          "icon": "robot"
+        }
+      ],
+      "composer.strip": [
+        {
+          "id": "takeover-status",
+          "icon": "robot"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+# StackChan physical events: write touch events to a local JSONL file.
+# The touch bridge in auto_voice.py tails this file.
+jsonl:
+  enabled: true
+  path: /root/workspace/tools/stackchan-mcp/logs/touch-events.jsonl

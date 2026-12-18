@@ -1,0 +1,37 @@
+{
+  "_comment": "Example takeover policy. Replace workspaces/roles with your own.",
+  "workspaces": {
+    "/workspace/role-a": {
+      "role": "角色A",
+      "engine": "moss"
+    },
+    "/workspace/role-b": {
+      "role": "角色B",
+      "engine": "minimax"
+    },
+    "/workspace/role-c": {
+      "role": "角色C",
+      "engine": "qwen"
+    }
+  },
+  "allowedTools": [
+    "load_tools",
+    "speak",
+    "hands_free",
+    "take_photo",
+    "move_head",
+    "get_head_angles",
+    "set_avatar",
+    "set_mouth",
+    "set_mouth_sequence",
+    "set_blink",
+    "set_led",
+    "set_leds",
+    "set_all_leds",
+    "clear_leds",
+    "get_status",
+    "get_device_info",
+    "get_touch_state",
+    "get_off_timeout"
+  ]
+}

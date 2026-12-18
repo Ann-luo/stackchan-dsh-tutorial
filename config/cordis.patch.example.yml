@@ -1,0 +1,76 @@
+# Example DSH profile patch for the StackChan MCP gateway.
+# Merge the `mcp-stackchan` entry into your DSH profile `cordis.patch.yml`
+# (or your platform's equivalent). Replace every placeholder before use.
+# Do NOT commit real tokens, keys, session IDs, or your personal host IP.
+
+- insert:
+    - id: mcp-stackchan
+      name: "@deepseek-ai/dsh-mcp-manager/server"
+      config:
+        serverName: stackchan
+        toolLoading: on-demand
+        transport: stdio
+        command: /root/workspace/tools/stackchan-mcp/venv/bin/python
+        args:
+          - -m
+          - stackchan_mcp
+        cwd: /root/workspace/tools/stackchan-mcp
+        env:
+          # Shared secret for the local gateway / voice service. Put the real
+          # value in your DSH credentials store or a 0600 token file, never here.
+          STACKCHAN_TOKEN: "${credential:STACKCHAN_TOKEN}"
+
+          # Host IP reachable from the robot (2.4 GHz LAN or phone hotspot).
+          STACKCHAN_LOCAL_OTA_HOST: "192.168.1.100"
+          STACKCHAN_LOCAL_OTA_PORT: "8767"
+
+          # Robot head safety limits are enforced in code; this env just
+          # triggers MCP reload in the author's setup (optional).
+          STACKCHAN_SAFE_LIMITS_NOTE: "yaw +/-75, pitch 10..80, speed <=240 deg/s"
+
+          # --- ASR / TTS credentials and providers -------------------------
+          STACKCHAN_DEEPSEEK_API_KEY: "${credential:DEEPSEEK_API_KEY}"
+          STACKCHAN_TTS_ENGINE: "deepseek-tts"
+          STACKCHAN_DEEPSEEK_TTS_VOICE: "stella"
+          STACKCHAN_ALIYUN_ASR_API_KEY: "${credential:DSH_MEDIA_ALIYUN_API_KEY}"
+          STACKCHAN_LISTEN_LANGUAGE: "zh"
+          STACKCHAN_ALIYUN_ASR_CONTEXT: ""   # add only generic hotwords, no real names
+
+          # --- Audio hook and voice service --------------------------------
+          STACKCHAN_AUDIO_HOOK_URL: "http://192.168.1.100:8768/voice"
+          STACKCHAN_AUTO_VOICE_AUTOSTART: "1"
+          STACKCHAN_AUTO_VOICE_SCRIPT: /root/workspace/tools/stackchan-mcp/auto_voice.py
+          STACKCHAN_AUTO_VOICE_LOG: /root/workspace/tools/stackchan-mcp/logs/auto-voice.log
+          STACKCHAN_AUTO_VOICE_LOCK: /tmp/stackchan-auto-voice.lock
+          STACKCHAN_AUTO_BACKEND: "dsh"
+          # Legacy fallback only; takeover routing normally uses voice_state.json.
+          STACKCHAN_AUTO_DSH_SESSION: "session-REPLACE_ME"
+          STACKCHAN_AUTO_TTS_ENGINE: "minimax"
+          # 如果用 MOSS TTS，填你自己账号里的音色 ID；仓库不提供真实 ID。
+          STACKCHAN_AUTO_MOSS_VOICE: "<YOUR_MOSS_VOICE_ID>"
+          STACKCHAN_AUTO_VOICE_STATE: /root/workspace/tools/stackchan-mcp/voice_state.json
+          STACKCHAN_AUTO_TAKEOVER_POLICY: /root/workspace/tools/stackchan-mcp/takeover_policy.json
+          STACKCHAN_NOTIFY_CONFIG: /root/workspace/tools/stackchan-mcp/notify.yml
+
+          # Local DSH voice bridge plugin (see src/dsh-voice-bridge).
+          # The route prefix must match the bridge's ROUTE_PREFIX.
+          STACKCHAN_AUTO_DSH_URL: "http://127.0.0.1:3080/dsh-voice-bridge-example/say"
+          STACKCHAN_AUTO_DSH_SESSIONS_URL: "http://127.0.0.1:3080/dsh-voice-bridge-example/sessions"
+          STACKCHAN_AUTO_DSH_TOKEN_FILE: /root/workspace/tools/dsh-voice-bridge/.token
+
+          # --- Continuous listening / VAD (tuning file overrides these) ----
+          STACKCHAN_HANDS_FREE_WAIT_MS: "12000"
+          STACKCHAN_HANDS_FREE_MAX_MS: "15000"
+          STACKCHAN_HANDS_FREE_SILENCE_MS: "900"
+          STACKCHAN_HANDS_FREE_RMS_THRESHOLD: "350"
+          STACKCHAN_HANDS_FREE_HTTP_TIMEOUT: "45"
+          # Optional delay between the typed role reply and arming the mic:
+          # STACKCHAN_HANDS_FREE_START_DELAY_S: "0.8"
+
+          # Optional custom avatar/battery overlay (files are not included in
+          # this repo; uncomment and point to your generated files):
+          # STACKCHAN_AVATAR_SET_PATH: /root/workspace/tools/stackchan-mcp/avatar/your-avatar.rgb565
+          # STACKCHAN_AVATAR_SET_MODE: layered
+          # STACKCHAN_AVATAR_BATTERY_REFRESH_S: "30"
+          # STACKCHAN_AVATAR_BATTERY_SCRIPT: /root/workspace/tools/stackchan-mcp/make_cute_avatar.py
+          # STACKCHAN_AVATAR_BATTERY_PYTHON: /usr/bin/python3

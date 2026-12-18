@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""Read-only self-check for the StackChan voice/takeover setup.
+
+Run with the same venv:
+    cd /root/workspace/tools/stackchan-mcp && venv/bin/python selfcheck.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+BASE = Path("/root/workspace/tools/stackchan-mcp")
+PLUGIN = Path("/root/.dsh/dsh-go/plugins/local-stackchan-takeover")
+PROFILE = Path("/root/.dsh/profiles/web")
+SITE = BASE / "venv/lib/python3.12/site-packages/stackchan_mcp"
+HEALTH_URL = "http://192.168.1.100:8768/health"
+CHECKER = Path("/root/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs")
+
+results: list[tuple[str, str, str]] = []
+
+
+def report(ok: bool | str, label: str, detail: str = "") -> None:
+    status = ok.upper() if isinstance(ok, str) else ("PASS" if ok else "FAIL")
+    results.append((status, label, detail))
+    suffix = f" — {detail}" if detail else ""
+    print(f"{status} {label}{suffix}")
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def configured_health_url() -> str:
+    """Follow the voice URL in the StackChan MCP config when the hotspot IP changes."""
+    try:
+        config = (PROFILE / "cordis.patch.yml").read_text(encoding="utf-8")
+    except OSError:
+        return HEALTH_URL
+    match = re.search(r'STACKCHAN_AUDIO_HOOK_URL:\s*"?([^"\s]+)"?', config)
+    if match:
+        hook = match.group(1)
+        if re.match(r"^https?://", hook):
+            return re.sub(r"/voice/?$", "/health", hook)
+    return HEALTH_URL
+
+
+def main() -> int:
+    live_health_url = configured_health_url()
+    gateway_pid = None
+    health = None
+    log_text = ""
+    plugin_version = None
+
+    required = [
+        "auto_voice.py",
+        "minimax_tts.py",
+        "moss_tts.py",
+        "qwen_tts.py",
+        "takeover_policy.json",
+        "voice_state.json",
+    ]
+    missing = [name for name in required if not (BASE / name).is_file()]
+    report(not missing, "workspace files", "missing: " + ", ".join(missing) if missing else "")
+
+    try:
+        policy = read_json(BASE / "takeover_policy.json")
+        workspaces = policy.get("workspaces") if isinstance(policy, dict) else None
+        allowed = policy.get("allowedTools") if isinstance(policy, dict) else None
+        ok = (
+            isinstance(workspaces, dict)
+            and {"/workspace/role-a", "/workspace/role-b", "/workspace/role-c"} <= set(workspaces)
+            and isinstance(allowed, list)
+            and "load_tools" in allowed
+            and "speak" in allowed
+            and "hands_free" in allowed
+            and "say" not in allowed
+            and "listen" not in allowed
+            and len(allowed) > 0
+        )
+        report(ok, "takeover policy", f"{len(workspaces or {})} workspaces, {len(allowed or [])} allowed tools")
+    except Exception as exc:
+        report(False, "takeover policy", str(exc))
+
+    state = None
+    try:
+        state = read_json(BASE / "voice_state.json")
+        ok = isinstance(state, dict) and isinstance(state.get("enabled"), bool)
+        ok = ok and isinstance(state.get("sessionId"), (str, type(None)))
+        report(ok, "voice state", f"enabled={state.get('enabled')} role={state.get('role')} session={state.get('sessionId')}")
+    except Exception as exc:
+        report(False, "voice state", str(exc))
+
+    plugin_files = [PLUGIN / "package.json", PLUGIN / "cordis.patch.yml", PLUGIN / "lib/index.js"]
+    report(all(p.is_file() for p in plugin_files), "native plugin files")
+    try:
+        plugin_version = read_json(PLUGIN / "package.json").get("version")
+    except Exception:
+        plugin_version = None
+    try:
+        plugin_text = (PLUGIN / "lib/index.js").read_text(encoding="utf-8")
+        ok = (
+            "TYPED_HANDS_FREE_COMMANDS" not in plugin_text
+            and "requestHandsFree" not in plugin_text
+            and "handleTypedHandsFreeCommand" not in plugin_text
+            and "clearUnboundSession" in plugin_text
+            and "evaluateStackchanToolCall" in plugin_text
+        )
+        report(ok, "plugin no longer intercepts typed commands")
+    except Exception as exc:
+        report(False, "plugin no longer intercepts typed commands", str(exc))
+    try:
+        plugin_text = (PLUGIN / "lib/index.js").read_text(encoding="utf-8")
+        auto_text = (BASE / "auto_voice.py").read_text(encoding="utf-8")
+        stdio_text = (SITE / "stdio_server.py").read_text(encoding="utf-8")
+        skill_text = Path("/root/.dsh/skills/stackchan-robot/SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        policy_text = (BASE / "takeover_policy.json").read_text(encoding="utf-8")
+        ok = (
+            "_handle_hands_free" in stdio_text
+            and 'name="hands_free"' in stdio_text
+            and '"/hands_free/' in stdio_text
+            and '"voice_turn"' in stdio_text
+            and "hands_free" in skill_text
+            and "60 字以内" in skill_text
+            and "hands_free" in policy_text
+            and "'hands_free'" in plugin_text
+            and "_DSH_VOICE_TURN" in auto_text
+            and "voice_turn" in auto_text
+        )
+        report(ok, "role hands_free tool code")
+    except Exception as exc:
+        report(False, "role hands_free tool code", str(exc))
+    report(Path("/root/.dsh/skills/stackchan-robot/SKILL.md").is_file(), "shared robot skill")
+    report((BASE / "notify.yml").is_file(), "touch notify config")
+
+    try:
+        pkg = read_json(PROFILE / "package.json")
+        deps = pkg.get("dependencies", {}) if isinstance(pkg, dict) else {}
+        bundles = (
+            pkg.get("dsh", {}).get("profile", {}).get("bundles", [])
+            if isinstance(pkg, dict)
+            else []
+        )
+        report(
+            "local-stackchan-takeover" in deps and "local-stackchan-takeover" in bundles,
+            "native plugin installed in web profile",
+        )
+    except Exception as exc:
+        report(False, "native plugin installed in web profile", str(exc))
+
+    try:
+        config = (PROFILE / "cordis.patch.yml").read_text(encoding="utf-8")
+        needed = [
+            "STACKCHAN_AUDIO_HOOK_URL",
+            "STACKCHAN_AUTO_VOICE_AUTOSTART",
+            "STACKCHAN_AUTO_VOICE_STATE",
+            "STACKCHAN_AUTO_TAKEOVER_POLICY",
+            "STACKCHAN_AUTO_BACKEND",
+        ]
+        absent = [key for key in needed if key not in config]
+        report(not absent, "stackchan MCP config", "missing: " + ", ".join(absent) if absent else "")
+    except Exception as exc:
+        report(False, "stackchan MCP config", str(exc))
+
+    checked_patches = [
+        "gateway.py",
+        "esp32_client.py",
+        "audio_stream.py",
+        "stdio_server.py",
+        "follow_pose_stream.py",
+        "stt/orchestrator.py",
+        "stt/__init__.py",
+        "stt/deepseek_asr.py",
+        "stt/aliyun_asr.py",
+        "tts/__init__.py",
+        "tts/deepseek_tts.py",
+        "tts/orchestrator.py",
+    ]
+    missing_patches = [name for name in checked_patches if not (SITE / name).is_file()]
+    report(not missing_patches, "stackchan_mcp custom files", "missing: " + ", ".join(missing_patches) if missing_patches else "")
+    try:
+        gateway_text = (SITE / "gateway.py").read_text(encoding="utf-8")
+        auto_text = (BASE / "auto_voice.py").read_text(encoding="utf-8")
+        report(
+            "_start_auto_voice" in gateway_text
+            and "_resolve_route" in auto_text
+            and "_watch_touches" in auto_text
+            and "_process_touch" in auto_text
+            and "_hands_free_loop" in auto_text
+            and "_arm_hands_free" in auto_text
+            and "_hands_free_listen_or_stop" in auto_text
+            and "stop_event" in auto_text,
+            "autostart + dynamic routing patches",
+        )
+    except Exception as exc:
+        report(False, "autostart + dynamic routing patches", str(exc))
+    try:
+        capture_text = (SITE / "capture_server.py").read_text(encoding="utf-8")
+        report(
+            "/hands_free_listen" in capture_text
+            and (BASE / "hands_free_gateway.py").is_file(),
+            "hands-free capture endpoint",
+        )
+    except Exception as exc:
+        report(False, "hands-free capture endpoint", str(exc))
+
+    try:
+        tuning = read_json(BASE / "hands_free_tuning.json")
+        ok = (
+            isinstance(tuning, dict)
+            and isinstance(tuning.get("rms_threshold"), (int, float))
+            and isinstance(tuning.get("voiced_rms_threshold"), (int, float))
+            and isinstance(tuning.get("min_voiced_ms"), (int, float))
+            and isinstance(tuning.get("onset_frames"), (int, float))
+            and isinstance(tuning.get("silence_ms"), (int, float))
+            and 200 <= tuning["rms_threshold"] <= 5000
+            and 50 <= tuning["voiced_rms_threshold"] <= 5000
+            and 1 <= tuning["onset_frames"] <= 10
+            and 120 <= tuning["min_voiced_ms"] <= 5000
+            and 300 <= tuning["silence_ms"] <= 3000
+        )
+        report(
+            ok,
+            "hands-free tuning file",
+            f"onset={tuning.get('rms_threshold')} voiced={tuning.get('voiced_rms_threshold')} "
+            f"min={tuning.get('min_voiced_ms')} frames={tuning.get('onset_frames')} "
+            f"silence={tuning.get('silence_ms')}",
+        )
+    except Exception as exc:
+        report(False, "hands-free tuning file", str(exc))
+
+    try:
+        plugin_text = (PLUGIN / "lib/index.js").read_text(encoding="utf-8")
+        auto_text = (BASE / "auto_voice.py").read_text(encoding="utf-8")
+        stdio_text = (SITE / "stdio_server.py").read_text(encoding="utf-8")
+        skill_text = Path("/root/.dsh/skills/stackchan-robot/SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        report(
+            "'speak'" in plugin_text
+            and "/speak" in auto_text
+            and "_handle_speak" in auto_text
+            and 'name="speak"' in stdio_text
+            and "_handle_speak_as_role" in stdio_text
+            and "`speak`" in skill_text
+            and "say" not in [
+                item
+                for item in read_json(BASE / "takeover_policy.json").get("allowedTools", [])
+            ],
+            "proactive speak code",
+        )
+    except Exception as exc:
+        report(False, "proactive speak code", str(exc))
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        gateways = []
+        voices = []
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            pid, ppid, args = parts
+            if "python -m stackchan_mcp" in args:
+                gateways.append((pid, ppid, args))
+            if "auto_voice.py" in args and "selfcheck" not in args:
+                voices.append((pid, ppid, args))
+        one_each = len(gateways) == 1 and len(voices) == 1
+        attached = bool(one_each and voices[0][1] == gateways[0][0])
+        report(one_each and attached, "gateway + single voice process", f"gateways={len(gateways)} voices={len(voices)}")
+        if one_each:
+            gateway_pid = gateways[0][0]
+    except Exception as exc:
+        report(False, "gateway + single voice process", str(exc))
+
+    if gateway_pid:
+        try:
+            age_proc = subprocess.run(
+                ["ps", "-o", "etimes=", "-p", gateway_pid],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            age_seconds = float(age_proc.stdout.strip())
+            started_at = time.time() - age_seconds
+            watched = [
+                BASE / "hands_free_gateway.py",
+                BASE / "auto_voice.py",
+                SITE / "gateway.py",
+                SITE / "esp32_client.py",
+                SITE / "audio_stream.py",
+                SITE / "stdio_server.py",
+                SITE / "capture_server.py",
+            ]
+            newest = max(path.stat().st_mtime for path in watched if path.is_file())
+            if started_at + 2.0 < newest:
+                report(
+                    "PENDING",
+                    "gateway/voice runtime freshness",
+                    f"gateway started {time.strftime('%H:%M:%S', time.localtime(started_at))}, "
+                    f"newer code at {time.strftime('%H:%M:%S', time.localtime(newest))}; restart needed",
+                )
+            else:
+                report(True, "gateway/voice runtime freshness", "bridge started after latest voice code")
+        except Exception as exc:
+            report("PENDING", "gateway/voice runtime freshness", str(exc))
+
+    try:
+        with urllib.request.urlopen(live_health_url, timeout=3) as resp:
+            health = json.loads(resp.read().decode())
+        expected_session = state.get("sessionId") if isinstance(state, dict) else None
+        ok = (
+            health.get("ok") is True
+            and health.get("takeover_session") == expected_session
+            and health.get("touch_watcher") is True
+            and isinstance(health.get("hands_free"), dict)
+        )
+        report(ok, "auto voice health", f"mode={health.get('mode')} role={health.get('role')} engine={health.get('tts_engine')}")
+    except Exception as exc:
+        report(False, "auto voice health", f"{live_health_url}: {exc}")
+
+    if isinstance(health, dict):
+        features = health.get("features")
+        required_features = {
+            "hands_free_prompt_stop",
+            "hands_free_stop_ack",
+            "hands_free_device_interrupt",
+            "hands_free_control_reply",
+            "proactive_speak",
+        }
+        present_features = set(features) if isinstance(features, list) else set()
+        missing_features = sorted(required_features - present_features)
+        if not missing_features:
+            report(True, "voice runtime features", ", ".join(str(item) for item in features))
+        else:
+            report(
+                "PENDING",
+                "voice runtime features",
+                "running voice service lacks "
+                + ", ".join(missing_features)
+                + "; restart gateway/engine",
+            )
+        reply_state = health.get("voice_turn")
+        ok_reply_state = (
+            isinstance(health.get("busy"), bool)
+            and isinstance(reply_state, dict)
+            and isinstance(reply_state.get("waiting"), bool)
+            and "session_id" in reply_state
+        )
+        if ok_reply_state:
+            report(
+                True,
+                "voice control reply state",
+                f"busy={health.get('busy')} waiting={reply_state.get('waiting')}",
+            )
+        else:
+            report(
+                "PENDING",
+                "voice control reply state",
+                "running voice service lacks busy/voice_turn; restart gateway/engine",
+            )
+
+    try:
+        log_text = (BASE / "logs/takeover.log").read_text(encoding="utf-8")
+        report(
+            "plugin-loaded" in log_text and "guard-installed" in log_text,
+            "takeover plugin/guard log",
+        )
+        loaded = None
+        for line in log_text.splitlines():
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(entry, dict) and entry.get("event") == "plugin-loaded":
+                loaded = entry
+        if loaded is None:
+            report("PENDING", "running plugin version", "no plugin-loaded entry; restart engine")
+        elif not isinstance(loaded.get("version"), str):
+            report(
+                "PENDING",
+                "running plugin version",
+                f"running log has no version; on disk {plugin_version}; restart engine",
+            )
+        elif loaded.get("version") == plugin_version:
+            report(True, "running plugin version", str(loaded.get("version")))
+        else:
+            report(
+                "PENDING",
+                "running plugin version",
+                f"running {loaded.get('version')}, on disk {plugin_version}; restart engine",
+            )
+    except Exception as exc:
+        report(False, "takeover plugin/guard log", str(exc))
+
+    if CHECKER.is_file() and shutil.which("node"):
+        with tempfile.TemporaryDirectory(prefix="stackchan-selfcheck-") as temp:
+            env = os.environ.copy()
+            env["STACKCHAN_TAKEOVER_STATE"] = str(Path(temp) / "state.json")
+            env["STACKCHAN_TAKEOVER_POLICY"] = str(BASE / "takeover_policy.json")
+            env["STACKCHAN_TAKEOVER_LOG"] = str(Path(temp) / "takeover.log")
+            try:
+                proc = subprocess.run(
+                    ["node", str(CHECKER), str(PLUGIN), "--load"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=env,
+                    check=False,
+                )
+                report(proc.returncode == 0, "dsh-go plugin checker")
+            except Exception as exc:
+                report(False, "dsh-go plugin checker", str(exc))
+    else:
+        print("SKIP dsh-go plugin checker (node or checker missing)")
+
+    typed_test = BASE / "tests/typed_hands_free_plugin_test.mjs"
+    if typed_test.is_file() and shutil.which("node"):
+        try:
+            proc = subprocess.run(
+                ["node", str(typed_test)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "takeover plugin tests", tail)
+        except Exception as exc:
+            report(False, "takeover plugin tests", str(exc))
+    else:
+        print("SKIP takeover plugin tests (node or test file missing)")
+
+    stop_test = BASE / "tests/hands_free_stop_test.py"
+    if stop_test.is_file():
+        venv_python = BASE / "venv/bin/python"
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        try:
+            proc = subprocess.run(
+                [python_exe, str(stop_test)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=str(BASE),
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "hands-free stop tests", tail)
+        except Exception as exc:
+            report(False, "hands-free stop tests", str(exc))
+    else:
+        print("SKIP hands-free stop tests (test file missing)")
+
+    speak_test = BASE / "tests/proactive_speak_test.py"
+    if speak_test.is_file():
+        venv_python = BASE / "venv/bin/python"
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        try:
+            proc = subprocess.run(
+                [python_exe, str(speak_test)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=str(BASE),
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "proactive speak tests", tail)
+        except Exception as exc:
+            report(False, "proactive speak tests", str(exc))
+    else:
+        print("SKIP proactive speak tests (test file missing)")
+
+    hands_free_tool_test = BASE / "tests/hands_free_tool_test.py"
+    if hands_free_tool_test.is_file():
+        venv_python = BASE / "venv/bin/python"
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        try:
+            proc = subprocess.run(
+                [python_exe, str(hands_free_tool_test)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=str(BASE),
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "hands_free tool tests", tail)
+        except Exception as exc:
+            report(False, "hands_free tool tests", str(exc))
+    else:
+        print("SKIP hands_free tool tests (test file missing)")
+
+    vad_test = BASE / "tests/vad_tuning_test.py"
+    if vad_test.is_file():
+        venv_python = BASE / "venv/bin/python"
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        try:
+            proc = subprocess.run(
+                [python_exe, str(vad_test)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=str(BASE),
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "hands-free VAD tests", tail)
+        except Exception as exc:
+            report(False, "hands-free VAD tests", str(exc))
+    else:
+        print("SKIP hands-free VAD tests (test file missing)")
+
+    failed = sum(1 for status, _, _ in results if status == "FAIL")
+    pending = sum(1 for status, _, _ in results if status == "PENDING")
+    print(f"\n{len(results) - failed - pending} passed, {pending} pending, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

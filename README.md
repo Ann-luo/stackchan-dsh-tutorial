@@ -1,0 +1,305 @@
+# StackChan × DeepSeek Harness：把桌面机器人接成你的本地多角色语音终端
+
+这是一个“折腾记录 + 可照着做”的开源仓库：把 M5Stack 的 StackChan（CoreS3）接到手机上的 DeepSeek Harness（DSH），让它成为当前对话角色的**耳朵和嘴**，并支持：
+
+- 点击屏幕说一句 → 语音识别 → 当前角色回复 → 用该角色自己的 TTS 声音播放；
+- **连续主动听**：语音说「开启主动听 / 关闭主动听」，或直接打字「开启主动听 / 关闭主动听」；
+- 三角色（可扩展）轮流接管：同一台机器人同一时刻只跟随当前打开的 DSH 对话；
+- 角色可以通过 MCP 工具控制转头、表情、灯、拍照、主动说一句，以及开关连续听；
+- 摸头互动、主动开口、状态栏/胶囊显示控制权。
+- 抵抗短噪声：1–2 个字的纯语气词（如「哇」「哦」「呜」「嗯」）在提交给角色前会被丢弃，不会变成角色会话里的一轮用户消息。
+
+> **重要说明**
+> 1. 这是一个非官方 DIY 项目，不保证与未来的 StackChan 固件、DSH 版本兼容。
+> 2. 文字/语音会经过你选择的 ASR / TTS 云服务，请自行确认隐私与费用。
+> 3. **不要**把真实 token、API Key、session ID、热点密码、设备 MAC、个人工作区路径提交到仓库；本仓库已脱敏，示例配置均需替换成你自己的值。
+> 4. 本方案**没有字幕**：机器人屏幕显示头像，文字内容看手机上的 DSH 对话即可。字幕需要改固件/UI，不在本仓库范围内。
+> 5. 刷机部分需要 Windows/Linux 电脑配合。刷机章节已按 Windows + esptool 5.7.0 实测补全；不同硬件/固件版本仍请以官方 release 和 [docs/FLASHING.md](docs/FLASHING.md) 为准。
+
+---
+
+## 使用边界与责任（先读）
+
+- 本项目是个人非官方教程和折腾记录，不隶属于 M5Stack、xiaozhi-esp32、DeepSeek/DSH、StackChan 或任何语音/云服务商，也不代表它们；商标和第三方组件归各自所有者。
+- 本项目按 **MIT License** 以 **AS IS** 提供（见 [LICENSE](LICENSE)），不提供任何明示或默示担保。刷机、改固件、改插件有风险，可能导致设备变砖、数据丢失、失去保修或账号/服务异常；请先完整备份，按自己的硬件和版本核对命令，后果由操作者自行承担。作者不承诺技术支持、远程代刷或设备维修。
+- 录音、拍照、语音识别/合成会把声音和画面送到第三方或本地服务。机器人放在公共区域或他人附近时，必须提前告知并取得合法授权。不得用于偷录、偷拍、监视、骚扰、冒充或其他违法/侵权用途；遵守当地法律、平台规则和他人隐私。
+- 不要把 WebSocket 网关、MCP、语音服务、本地 OTA 或设备控制接口暴露到公网；不要关闭鉴权；不要使用默认 token；不要把真实 token、API Key、热点密码、会话 ID、设备 MAC、个人路径或含隐私的截图发到 Issue/PR/仓库。
+- 第三方 ASR/TTS/模型、DSH、StackChan、固件及其上游项目各有自己的许可证、条款、费用和可用性；本项目不替代它们，也不对其收费、封号、变更或故障负责。
+- Issue/PR 只用于可复现的问题和明确的改进，不保证及时响应；提交前请脱敏。如果你不接受以上任何一条，请不要使用或复制本仓库。
+
+---
+
+## 1. 成品能做什么
+
+- 三个（或更多）角色共用一台 StackChan，每个角色有自己的 DSH 会话和 TTS 音色；
+- 在 DSH 里打开「机器人接管」后，机器人只跟当前对话的角色走；
+- 点一下屏幕开始单句录音，再点一下结束；或者说/打字「开启主动听」进入连续对话；
+- 连续听说完一句约 0.9 秒自动收尾，角色回复时不会录到自己的声音；
+- 短促噪声（1–2 字纯语气词）会被过滤掉，不会触发角色回复；暂时收不到设备音频（stall）会等待后重试，不会直接结束主动听；
+- 长回复播放完会多留一点时间，避免下一次开始听时切掉回复尾部；
+- 监听中按屏幕会中断监听并释放麦克风；
+- 摸头会触发当前角色的语音回应；角色也可调用 `speak` 主动开口；
+- 角色调用机器人工具受白名单保护，`say`/`listen`、网关配置、GPIO/I2C、刷机等不开放。
+
+## 2. 你需要准备什么
+
+| 项目 | 说明 |
+|---|---|
+| 机器人 | M5Stack StackChan（CoreS3 / ESP32-S3），带舵机、屏幕、麦克风、喇叭 |
+| 刷机电脑 | Windows 或 Linux；用于备份原厂 Flash、刷 `kisaragi-mochi/stackchan-mcp` 固件（见 [docs/FLASHING.md](docs/FLASHING.md)） |
+| 主机 | 一台 Android 手机（DSH Go + 引擎 + Ubuntu proot），或一台 Linux 机器；必须能常开并和机器人处在同一 2.4GHz 局域网/热点 |
+| DSH | DeepSeek Harness App/引擎（本项目在 2026-12 的版本上开发；参考环境为 DSH Go 2.0.0 / 引擎 0.3.0-rc.2） |
+| Python | 3.12（本项目使用 Android Ubuntu proot 内的 Python 3.12） |
+| 账号/Key | DashScope（ASR，以及可选的 Qwen TTS）、DeepSeek（可选 TTS / 文本）、MiniMax、MOSS 等，按你启用的引擎准备 |
+| 网络 | 2.4GHz Wi-Fi 或手机热点；热点/局域网 IP 固定更省心；手机热点密码变更后可能需要给机器人重新配网 |
+
+> 当前仓库不包含固件二进制；固件来自上游项目：
+> <https://github.com/kisaragi-mochi/stackchan-mcp>（镜像基于 xiaozhi-esp32）。请按上游 README 与你实际到手的硬件操作。
+
+## 3. 整体架构
+
+```
+┌────────────────────┐   WebSocket :8765    ┌───────────────────────────┐
+│ StackChan 固件      │◀────────────────────▶│ stackchan-mcp 网关 (Python)│
+│ (xiaozhi / stackchan│                      │  · MCP 服务 (stdio)        │
+│  mcp firmware)      │   HTTP :8766          │  · 音频采集/回传            │
+│  · 屏幕/舵机/灯/相机 │◀────────────────────▶│  · 本地 OTA :8767          │
+└────────────────────┘                       └────────────┬──────────────┘
+                                                          │ stdio MCP
+                                                          ▼
+                                               ┌───────────────────────────┐
+                                               │ DSH 引擎 + 当前角色会话     │
+                                               │  · MCP 工具（受接管守卫）   │
+                                               │  · dsh-voice-bridge 插件    │
+                                               │  · local-stackchan-takeover │
+                                               └────────────┬──────────────┘
+                                                            │ HTTP /say（voice bridge）
+┌────────────────────┐   HTTP :8768           ┌────────────▼──────────────┐
+│ auto_voice.py 语音  │◀──────────────────────▶│ 语音桥 / 路由 / TTS / ASR   │
+│ 服务（常驻子进程）  │   /voice /speak         │ 按当前接管角色选择音色       │
+│ · ASR / TTS 适配    │   /hands_free/*         └───────────────────────────┘
+└────────────────────┘
+```
+
+**端口约定（可在配置中修改）：**
+
+| 端口 | 用途 |
+|---|---|
+| 8765 | StackChan 设备 WebSocket 网关（`ws://<HOST>:8765/`） |
+| 8766 | 网关 HTTP：设备录音上传/音频 hook、TTS PCM 播放（`/pcm`）、连续听采集（`/hands_free_listen`） |
+| 8767 | 本地 OTA 服务（设备 OTA 地址 `http://<HOST>:8767/xiaozhi/ota/`） |
+| 8768 | `auto_voice.py` 语音服务（`/voice`、`/speak`、`/hands_free/start|stop`、`/health`） |
+
+**身份与路由：**
+
+- DSH 当前打开的对话 + 「机器人接管」开关会写入 `voice_state.json`（`enabled`、`sessionId`、`workspace`、`role`）；
+- `auto_voice.py` 根据 `voice_state.json` 找到当前角色、对应 DSH 会话和 TTS 引擎；
+- DSH Go 原生插件 `local-stackchan-takeover` 负责：跟随当前对话、机器人工具守卫、状态栏/胶囊、以及新对话无会话时清空旧路由；
+- 角色只能使用白名单工具（白名单外的工具默认拒绝；特别地 **不开放原始 `say`/`listen`**）。
+
+## 4. 仓库结构
+
+```
+README.md                        本文件（总教程）
+LICENSE                          MIT（本仓库自有代码）
+licenses/                        上游第三方许可证（stackchan-mcp 等）
+docs/
+  ARCHITECTURE.md                组件、协议、启动顺序、状态机
+  VOICE_AND_ROLES.md             ASR/TTS、音色、命令行/打字口令、VAD 调参
+  TROUBLESHOOTING.md             踩坑与排障（含状态栏无会话、回声、重启瞬态）
+  FLASHING.md                    刷机、备份、配网和本地 OTA（已补全）
+config/
+  cordis.patch.example.yml       DSH profile 的 MCP 配置示例（需替换占位符）
+  takeover_policy.example.json   角色工作区/白名单示例
+  voice_state.example.json       接管状态示例
+  notify.example.yml             摸头 JSONL 通知配置示例
+  hands_free_tuning.json         连续听 VAD 参数
+src/
+  stackchan_mcp/                 需要覆盖进 stackchan-mcp venv 的 13 个修改文件
+  stackchan_voice/               语音服务、TTS 适配、连续听网关、自检（脱敏）
+  stackchan_voice/tests/         离线测试
+  dsh-voice-bridge/              DSH 语音桥插件（Cordis）
+  local-stackchan-takeover/      DSH Go 原生接管插件
+  skills/stackchan-robot/        共享给角色的技能说明
+```
+
+> 路径说明：脚本和示例配置里出现的 `/root/workspace/...` 只是作者环境下的**通用示例路径**；请按你的安装位置统一修改。角色工作区、角色名、会话 ID 等全部是占位符。
+
+## 5. 快速开始
+
+### 5.1 刷机与配网（先备份，再刷 merged-binary）
+
+完整命令、校验、本地 OTA 和失败恢复见 [docs/FLASHING.md](docs/FLASHING.md)。最少记住这几点：
+
+- 设备：M5Stack StackChan（CoreS3、ESP32-S3R8、16MB Flash、8MB PSRAM）；
+- 目标固件：`kisaragi-mochi/stackchan-mcp` 的 `firmware-v1.18.0`（基于 xiaozhi 2.2.6）；先核对 release 页的文件名和 SHA256，第一次整包只用 `merged-binary.bin` 写 `0x0`；
+- 刷机前**必须完整备份 16MB 原厂 Flash**，确认大小 `16,777,216` 字节并记下校验值；**不要先擦除再备份**；
+- 确认未开启 Secure Boot / Flash 加密；不要开启；
+- 清空重装时先 `erase_flash` 再 `write_flash 0x0 merged-binary.bin`；`xiaozhi.bin` 写 `0x20000` 是保留 NVS 的应用更新，首次不要混用；
+- 首次启动会开 `Xiaozhi-XXXX` 开放热点，手机连上后打开 `http://192.168.4.1`。在 **Advanced** 页填 WebSocket 网关、token 和 **Custom OTA URL**；主机侧要设置 `STACKCHAN_LOCAL_OTA_HOST=<HOST_IP>`，让本地 OTA stub 监听 8767。只填 WebSocket 地址/token 不填本地 OTA，会卡在 xiaozhi.me 激活；
+- 设备 OTA 地址示例：`http://<HOST>:8767/xiaozhi/ota/`；WS 网关：`ws://<HOST>:8765/`。
+
+### 5.2 安装 stackchan-mcp 与覆盖补丁
+
+在主机（手机 Ubuntu proot 或 Linux）上：
+
+```bash
+mkdir -p /root/workspace/tools
+cd /root/workspace/tools/stackchan-mcp
+
+# 1) 创建虚拟环境并安装指定版本
+python3 -m venv venv
+venv/bin/pip install -U pip
+venv/bin/pip install "stackchan-mcp==0.21.0"
+
+# 2) 覆盖本仓库提供的 13 个修改文件
+#    路径以实际 venv 的 site-packages 为准（下面是 Python 3.12 示例）
+SITE="/root/workspace/tools/stackchan-mcp/venv/lib/python3.12/site-packages/stackchan_mcp"
+cp -r /path/to/repo/src/stackchan_mcp/. "$SITE"/
+
+# 3) 系统依赖（语音编解码）
+#    Debian/Ubuntu 需要 libopus0；若你的环境已装可跳过
+sudo apt-get update && sudo apt-get install -y libopus0
+
+# 4) 放入语音服务与工具文件
+cp /path/to/repo/src/stackchan_voice/*.py /root/workspace/tools/stackchan-mcp/
+cp /path/to/repo/src/stackchan_voice/hands_free_tuning.json /root/workspace/tools/stackchan-mcp/
+mkdir -p /root/workspace/tools/stackchan-mcp/logs
+```
+
+> **升级注意**：重新 `pip install` / 升级 `stackchan-mcp` 会覆盖 `site-packages` 里的修改文件。升级前先备份、对照 `src/stackchan_mcp/` 重贴，并运行自检。本项目写于 `stackchan-mcp 0.21.0`。
+
+### 5.3 配置 DSH MCP 与语音服务
+
+1. 复制 `config/cordis.patch.example.yml` 中 `mcp-stackchan` 的 `env` 到你的 DSH profile 的 `cordis.patch.yml`，替换：
+   - `${credential:...}` 为你自己的凭据引用，或改成明确的环境变量；
+   - `/root/workspace/...` 为你的实际路径；
+   - `192.168.1.100` 为你的主机 IP（手机热点/局域网地址）；
+   - `STACKCHAN_AUTO_DSH_SESSION` 为你的角色会话 ID（旧版 env 兜底；接管开启后通常由状态文件动态路由）。
+2. 准备 token 文件（权限 0600）：`/root/workspace/tools/stackchan-mcp/token`，内容与机器人配置里的网关 token 一致；不要把真实 token 提交到 Git。
+3. ASR/TTS Key 放本地 secrets 文件或使用 `${credential:...}` 引用；示例配置中只出现占位符。
+4. 确认 `STACKCHAN_AUTO_VOICE_AUTOSTART=1`，这样网关启动时会自动拉起 `auto_voice.py`。
+
+启动 DSH 后，网关应监听 `0.0.0.0:8765`，设备重连；`get_status` 应返回 `connected: true`，工具数量约 49（加上自定义工具）。
+
+### 5.4 安装两个 DSH 插件
+
+**A. `dsh-voice-bridge`（Cordis 插件，本地语音桥）**
+
+- 源码在 `src/dsh-voice-bridge/`；它把 `/dsh-voice-bridge-example/{ping,sessions,say}` 注册到 DSH 本机 Web 服务（仅监听 127.0.0.1），使用 `.token` 做 `x-voice-bridge-token` 校验。
+- 按你的 DSH 版本的本地插件安装方式加载；确保 `auto_voice.py` 的 `STACKCHAN_AUTO_DSH_URL` / `STACKCHAN_AUTO_DSH_TOKEN_FILE` 指向它，并把路由前缀从示例 `dsh-voice-bridge-example` 换成你自己随机字符串（两处要一致）。
+
+**B. `local-stackchan-takeover`（DSH Go 原生插件，接管开关与工具守卫）**
+
+```bash
+# 在本机 DSH Go 环境中安装（路径按实际修改）
+dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
+```
+
+- 插件会在输入框上方添加「机器人接管」胶囊与状态条；
+- 状态文件默认 `.../stackchan-mcp/voice_state.json`，策略文件默认 `.../stackchan-mcp/takeover_policy.json`；
+- 改插件代码后需要重启 App 引擎（或按 App 原生插件加载方式重载）；改清单/配置可以自动重读。
+
+**C. 角色技能**
+
+把 `src/skills/stackchan-robot/SKILL.md` 复制到你的 DSH skills 目录（如 `~/.dsh/skills/stackchan-robot/SKILL.md`）。角色通过该技能知道何时调用 `load_tools`、`speak`、`hands_free`，以及不要碰 `say`/`listen`。如果角色旧会话里缓存了旧版技能，让它重新加载技能或新开对话。
+
+### 5.5 配置角色与音色
+
+1. 复制 `config/takeover_policy.example.json` 为 `tools/stackchan-mcp/takeover_policy.json`，将工作区路径、角色名、TTS 引擎替换为你自己的设置；
+2. 复制 `config/voice_state.example.json` 为 `tools/stackchan-mcp/voice_state.json`（或交给插件初始化），保持字段：
+   `enabled`、`sessionId`、`workspace`、`role`；
+3. 在 `auto_voice.py` 支持的后端中选择 ASR/TTS（DeepSeek / MiniMax / MOSS / Qwen 等），把对应 API Key 写入本地 secrets 文件或 env；
+4. 如果用 MOSS，设置 `STACKCHAN_AUTO_MOSS_VOICE=<你的 MOSS 音色 ID>`；仓库不提供真实音色 ID，示例策略里的 `moss` 只是引擎示例；
+5. 每个角色一个 DSH 会话；TTS 引擎按角色映射（示例策略中的 `engine` 字段）；
+6. 当前开启接管时，角色工具有白名单；**原始 `say`/`listen` 不开放**。
+
+> 注意：`auto_voice.py` 中的默认角色映射/路径只是示例；请按你的实际角色名、工作区路径修改。不要复制真实角色名到公开仓库。
+
+### 5.6 启动与自检
+
+- 启动 DSH 引擎后，`auto_voice.py` 由网关自动拉起；检查 `GET http://<HOST>:8768/health` 返回 `ok: true`。
+- 运行自检（需先按你的路径改好自检脚本中的占位符）：
+  ```bash
+  cd /root/workspace/tools/stackchan-mcp
+  venv/bin/python selfcheck.py
+  ```
+  期望全部 PASS。`selfcheck.py` 会检查补丁、进程、健康接口、插件版本与离线测试。
+- 在 DSH 当前角色对话里打开「机器人接管」，状态条应显示 `机器人接管：开 · 角色名`。
+
+## 6. 使用方式
+
+### 6.1 单句录音
+
+- 点一下机器人屏幕，听到提示音后说话；再点一下结束；
+- 录音会进入当前接管角色的 DSH 会话，角色用自己的 TTS 声音回答。
+
+### 6.2 连续主动听
+
+- **语音开启**：点一下屏幕说「开启主动听」（或「开主动听」）；角色回一句后会进入连续监听；
+- **语音关闭**：连续监听中说「关闭主动听」（或「关掉主动听」）；角色回复后停止；
+- **打字开启/关闭**：在角色对话里直接发「开启主动听」/「关闭主动听」。角色会调用 `hands_free` 工具：
+  - 开启：角色先回复 → 机器人用角色声音读回复 → 约 0.8 秒后开始监听；
+  - 关闭：先停麦 → 等语音服务空闲 → 用角色声音读回复；
+- 监听中按一下屏幕：中断监听并释放麦克风（之后普通点屏录音恢复）；
+- 连续监听的 VAD 参数在 `hands_free_tuning.json`，每请求热读：
+  ```json
+  {
+    "rms_threshold": 350,
+    "voiced_rms_threshold": 350,
+    "onset_frames": 2,
+    "min_voiced_ms": 120,
+    "silence_ms": 900,
+    "wait_ms": 12000,
+    "max_speech_ms": 15000,
+    "pre_roll_frames": 5,
+    "stall_s": 2.0
+  }
+  ```
+- 短促噪声会被过滤：ASR 结果去掉标点后只有 1–2 个字且全是「嗯/哦/啊/哇/呜/诶/哎/哈/喂…」这类语气词时，`auto_voice.py` 不会把它送进角色会话，而是记日志后继续听（单句录音和连续听都生效）。注意它只挡纯短语气词，噪声若被识别成更长的乱句仍可能通过。
+- 连续听等待设备音频超过 `stall_s`（默认 2 秒）时不再结束主动听：`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重试；只有设备主动发 `listen.stop`（点屏）才算抢占并结束。
+- 长回复保护：`/pcm` 返回只代表音频帧已发完，设备可能还在播放；固件在开始新的聆听时清空解码队列，所以 `auto_voice.py` 在短回复后保持 0.6 秒间隔，回复长于 4 秒时按音频时长多等最多 1.8 秒（例如 10 秒回复约等 2.4 秒）。
+- 仍存在的小毛病：说话中途停顿超过 0.9 秒可能提前收尾；长回复若遇到固件长播放卡顿仍可能断音（等待时间已尽量放宽）。想改停顿可先把 `silence_ms` 调到 1200–1500 试；见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
+### 6.3 摸头与主动开口
+
+- 摸机器人头部会触发当前接管角色的语音回应（watcher 读取 `logs/touch-events.jsonl`）；
+- 角色可以调用 MCP 工具 `speak` 用自己声音说一句（≤200 字）；机器人忙或正在监听时会拒绝；
+- `local-stackchan-takeover` 会把工具调用限制在当前会话 + 白名单内。
+
+## 7. 已知限制与排障
+
+- **没有字幕**：屏幕是头像/状态，文字在手机 DSH 对话里看；字幕需要改固件（本仓库不做）。
+- **一次只能一个角色**：机器人只有一个麦克风/喇叭，接管跟随当前对话；不是三个人同时说话。
+- **重启后的瞬态**：App 引擎刚重启时，自检可能瞬时看到两个网关进程（旧网关还在退出），等几秒再跑即可。
+- **手动运行插件检查器的坑**：检查器会读写 `STACKCHAN_TAKEOVER_STATE/LOG/POLICY`；如果不带临时路径，会把你的真实 `voice_state.json` 写成 `check-session`。运行检查器时务必带临时 env。
+- **升级**：`pip install`/更新会覆盖修改过的 site-packages 文件；更新前备份并按 `src/stackchan_mcp/` 重贴。
+- **热点/配网**：机器人保存的 Wi-Fi 密码与热点名需匹配；换密码后可能重新配网。
+- **配网后卡在 xiaozhi.me 激活**：设备连上了 Wi-Fi 但串口反复 `Activating...`、屏幕显示激活码时，先检查配网页 Advanced 的 Custom OTA URL 是否指向 `http://<HOST_IP>:8767/xiaozhi/ota/`，以及主机 `STACKCHAN_LOCAL_OTA_HOST` 是否绑定到机器人能访问的热点 IP。只填 WebSocket URL/token 不够；gateway 的本地 OTA stub 就是为跳过这一步准备的。
+- 详细排障见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)；组件细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；语音与角色见 [docs/VOICE_AND_ROLES.md](docs/VOICE_AND_ROLES.md)。
+
+## 8. 隐私与安全
+
+- 语音会送到 ASR 云服务，回复会送到 TTS 云服务；确认你接受哪些供应商、费用和隐私条款；
+- API Key、token、会话 ID、热点信息不要提交到 Git；仓库所有示例都是占位符；
+- 机器人不应放在能录制他人隐私的环境里长期开麦；连续听只在明确开启时工作；
+- 公开部署时给仪表/控制接口加鉴权，别把网关端口暴露到公网；
+- 三个角色共享一台机器人意味着“谁当前接管谁就能听/说”，不要把它当作保密通信设备。
+
+## 9. 刷机与电脑端分工
+
+刷机步骤已补全，见 [docs/FLASHING.md](docs/FLASHING.md)。分工：
+
+- 电脑端：备份 16MB Flash 并校验；用 esptool 擦除和刷入；用 115200 串口日志确认启动；配网时填 Wi-Fi、WebSocket URL/token 和**本地 OTA 地址**；确认设备不再卡在 xiaozhi.me 激活。
+- 主机端：DSH、MCP 网关、`STACKCHAN_LOCAL_OTA_HOST`/8767、语音服务、插件、角色路由与自检。
+- 设备端：2.4GHz Wi-Fi、屏幕/舵机/音频/触摸；首次整包写 `0x0`，不要把 `xiaozhi.bin` 当成首次刷写。
+
+## 10. 许可证与致谢
+
+- 本仓库自有代码以 **MIT License** 发布（见 [LICENSE](LICENSE)）。
+- `src/stackchan_mcp/` 中修改自 [kisaragi-mochi/stackchan-mcp](https://github.com/kisaragi-mochi/stackchan-mcp) 的文件保留其 MIT 许可与版权声明；上游项目还包含 GPL-3.0 的 SCServo 舵机 SDK（本仓库未包含固件二进制/SDK，如分发固件请遵循其许可证）。
+- xiaozhi-esp32、DeepSeek Harness、M5Stack StackChan 及相关 TTS/ASR 服务归各自作者/厂商所有。
+
+---
+
+*本仓库是脱敏后的整理版；如果照着做遇到问题，请按你自己的环境版本和日志排查。*

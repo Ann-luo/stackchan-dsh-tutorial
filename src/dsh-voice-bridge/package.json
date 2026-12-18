@@ -1,0 +1,17 @@
+{
+  "name": "@local/dsh-voice-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local HTTP bridge for sending text to a DSH Session and reading its final reply (for the voice terminal).",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": ["index.js", "cordis.patch.yml", "README.md", ".gitignore"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
