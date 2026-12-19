@@ -172,6 +172,49 @@ def main() -> int:
     except Exception as exc:
         report(False, "stackchan MCP config", str(exc))
 
+    try:
+        role_map_path = BASE / "avatar_roles.json"
+        if role_map_path.is_file():
+            role_map = read_json(role_map_path)
+            ok = isinstance(role_map, dict)
+            entries = 0
+            details = []
+            if isinstance(role_map, dict):
+                for role, entry in role_map.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    entries += 1
+                    script = entry.get("script")
+                    output = entry.get("out") or entry.get("path")
+                    script_ok = isinstance(script, str) and Path(script).is_file()
+                    out_ok = (
+                        isinstance(output, str)
+                        and Path(output).is_file()
+                        and Path(output).stat().st_size == 14 * 160 * 120 * 2
+                    )
+                    if not (script_ok and out_ok):
+                        ok = False
+                    details.append(f"{role}:{'ok' if script_ok and out_ok else 'BAD'}")
+            ok = ok and entries > 0
+            report(ok, "role avatar map + packs", ", ".join(details) if details else "no role entries")
+            avatar_state_path = BASE / "avatar_state.json"
+            if avatar_state_path.is_file():
+                avatar_state = read_json(avatar_state_path)
+                avatar_name = (
+                    avatar_state.get("avatar") if isinstance(avatar_state, dict) else None
+                )
+                report(
+                    isinstance(avatar_name, str) and bool(avatar_name),
+                    "avatar runtime state",
+                    f"avatar={avatar_name}",
+                )
+            else:
+                report(True, "avatar runtime state", "not created yet")
+        else:
+            print("SKIP role avatar map checks (avatar_roles.json not present)")
+    except Exception as exc:
+        report(False, "role avatar map + packs", str(exc))
+
     checked_patches = [
         "gateway.py",
         "esp32_client.py",
@@ -204,6 +247,21 @@ def main() -> int:
         )
     except Exception as exc:
         report(False, "autostart + dynamic routing patches", str(exc))
+    try:
+        gateway_text = (SITE / "gateway.py").read_text(encoding="utf-8")
+        report(
+            "AVATAR_ROLE_MAP_ENV" in gateway_text
+            and "_resolve_role_avatar_map" in gateway_text
+            and "_read_role_avatar_state" in gateway_text
+            and "_write_role_avatar_state" in gateway_text
+            and "avatar role switch" in gateway_text
+            and "get_external_power_auto_off" in gateway_text
+            and "discharging" in gateway_text
+            and 'args.append("--charging")' in gateway_text,
+            "role avatar switching + charging overlay code",
+        )
+    except Exception as exc:
+        report(False, "role avatar switching + charging overlay code", str(exc))
     try:
         capture_text = (SITE / "capture_server.py").read_text(encoding="utf-8")
         report(
@@ -303,6 +361,7 @@ def main() -> int:
             watched = [
                 BASE / "hands_free_gateway.py",
                 BASE / "auto_voice.py",
+                BASE / "avatar_roles.json",
                 SITE / "gateway.py",
                 SITE / "esp32_client.py",
                 SITE / "audio_stream.py",
@@ -527,6 +586,26 @@ def main() -> int:
             report(False, "hands-free VAD tests", str(exc))
     else:
         print("SKIP hands-free VAD tests (test file missing)")
+
+    avatar_test = BASE / "tests/avatar_role_switch_test.py"
+    if avatar_test.is_file():
+        venv_python = BASE / "venv/bin/python"
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        try:
+            proc = subprocess.run(
+                [python_exe, str(avatar_test)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=str(BASE),
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "avatar role switch tests", tail)
+        except Exception as exc:
+            report(False, "avatar role switch tests", str(exc))
+    else:
+        print("SKIP avatar role switch tests (test file missing)")
 
     failed = sum(1 for status, _, _ in results if status == "FAIL")
     pending = sum(1 for status, _, _ in results if status == "PENDING")

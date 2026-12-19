@@ -55,6 +55,7 @@ BEAT_MODE_LISTEN_STOP_TIMEOUT_S = 3.0
 AVATAR_SET_PATH_ENV = "STACKCHAN_AVATAR_SET_PATH"
 AVATAR_SET_MODE_ENV = "STACKCHAN_AVATAR_SET_MODE"
 AVATAR_SET_TIMEOUT_ENV = "STACKCHAN_AVATAR_SET_TIMEOUT"
+AVATAR_ROLE_MAP_ENV = "STACKCHAN_AVATAR_ROLE_MAP"
 _AVATAR_FRAME_BYTES = 160 * 120 * 2
 _AVATAR_LAYERED_BYTES = 14 * _AVATAR_FRAME_BYTES
 _AVATAR_MATRIX_BYTES = 90 * _AVATAR_FRAME_BYTES
@@ -675,10 +676,83 @@ class Gateway:
             logger.info("local OTA stub listening on http://%s:%d/", host, port)
             return
 
-    # ---- Periodic battery readout in the avatar -------------------------
+    # ---- Periodic battery readout / role avatar in the display ----------
+
+    @staticmethod
+    def _read_role_avatar_state(path: str) -> str | None:
+        if not path:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        avatar = data.get("avatar")
+        if isinstance(avatar, str) and avatar.strip():
+            return avatar.strip()
+        return None
+
+    @staticmethod
+    def _write_role_avatar_state(path: str, avatar: str) -> None:
+        if not path:
+            return
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp = f"{path}.tmp-{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"avatar": avatar, "updatedAt": int(time.time() * 1000)},
+                    fh,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                fh.write("\n")
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.warning("avatar state write failed: %s: %s", path, exc)
+
+    @staticmethod
+    def _resolve_role_avatar_map() -> dict[str, dict[str, str]]:
+        raw = os.getenv(AVATAR_ROLE_MAP_ENV, "").strip()
+        if not raw:
+            return {}
+        path = os.path.expanduser(raw)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.warning("avatar role map read failed: %s: %s", path, exc)
+            return {}
+        if not isinstance(data, dict):
+            logger.warning("avatar role map is not an object: %s", path)
+            return {}
+        roles: dict[str, dict[str, str]] = {}
+        for role, entry in data.items():
+            if not isinstance(role, str) or not role.strip():
+                continue
+            if not isinstance(entry, dict):
+                continue
+            script = entry.get("script")
+            output = entry.get("out") or entry.get("path")
+            if not isinstance(script, str) or not isinstance(output, str):
+                logger.warning(
+                    "avatar role %r needs string 'script' and 'out'", role
+                )
+                continue
+            script = os.path.expanduser(script)
+            output = os.path.expanduser(output)
+            if not os.path.isfile(script):
+                logger.warning("avatar role %s script missing: %s", role, script)
+                continue
+            roles[role.strip()] = {"script": script, "path": output}
+        return roles
 
     def _battery_refresh_settings(self):
-        """Return (script, interval, avatar_config) or None when disabled."""
+        """Return (script, interval, avatar_config, role_map) or None."""
         script = os.getenv("STACKCHAN_AVATAR_BATTERY_SCRIPT", "").strip()
         if not script:
             return None
@@ -691,37 +765,94 @@ class Gateway:
         avatar = resolve_configured_avatar_set()
         if avatar is None:
             return None
-        return script, max(5.0, interval), avatar
+        return script, max(5.0, interval), avatar, self._resolve_role_avatar_map()
 
     async def _battery_avatar_loop(self) -> None:
-        """Keep the battery percentage baked into the avatar up to date.
+        """Keep the role avatar and its battery readout up to date.
 
         The xiaozhi status bar is hidden by the full-screen avatar image, so
-        the pack generator draws the battery icon into the frames. This loop
-        queries the device every ``STACKCHAN_AVATAR_BATTERY_REFRESH_S`` seconds,
-        regenerates the pack only when the level/charging state changes, and
-        pushes it with the normal avatar-set fetch pipeline.
+        each role's generator draws a battery icon into its frames. This loop
+        polls ``STACKCHAN_AVATAR_ROLE_STATE`` (voice_state.json) for a role
+        change and queries the device every
+        ``STACKCHAN_AVATAR_BATTERY_REFRESH_S`` seconds. It regenerates a pack
+        only when the active role/avatar, battery level, or external-power
+        state changes, then pushes it with the normal avatar-set pipeline.
+        A null or unmapped role keeps the current avatar. Takeover on/off is intentionally not consulted: the avatar
+        follows the conversation role either way.
         """
         settings = self._battery_refresh_settings()
         if settings is None:
             return
-        script, interval, avatar = settings
+        script, interval, avatar, role_map = settings
         python_bin = os.getenv(
             "STACKCHAN_AVATAR_BATTERY_PYTHON", "/usr/local/bin/python3"
         )
-        last_state = None
-        logger.info(
-            "battery avatar refresh started: interval=%.0fs script=%s",
-            interval, script,
+        role_state_path = os.path.expanduser(
+            os.getenv("STACKCHAN_AVATAR_ROLE_STATE", "").strip()
+            or os.getenv("STACKCHAN_AUTO_VOICE_STATE", "").strip()
         )
+        state_path = os.path.expanduser(
+            os.getenv("STACKCHAN_AVATAR_STATE", "").strip()
+        )
+        poll_interval = 0.5
+        default_cfg = {"script": script, "path": avatar["path"]}
+        active_key = "__default__"
+        active = default_cfg
+        last_active = self._read_role_avatar_state(state_path)
+        if last_active and last_active in role_map:
+            active_key = last_active
+            active = role_map[last_active]
+        last_checked = 0.0
+        last_state = None
+        force_refresh = True
+        if role_map and not role_state_path:
+            logger.warning(
+                "avatar role map set but no role state file path configured"
+            )
+        logger.info(
+            "avatar refresh started: interval=%.0fs default=%s roles=%s",
+            interval, default_cfg["path"], sorted(role_map),
+        )
+
         while self._running:
             try:
-                await asyncio.sleep(interval)
+                await asyncio.sleep(poll_interval)
                 if not self._running:
                     break
+
+                if role_map and role_state_path:
+                    try:
+                        with open(role_state_path, "r", encoding="utf-8") as fh:
+                            role_state = json.load(fh)
+                    except (OSError, ValueError):
+                        role_state = None
+                    role = (
+                        role_state.get("role")
+                        if isinstance(role_state, dict)
+                        else None
+                    )
+                    if (
+                        isinstance(role, str)
+                        and role in role_map
+                        and role != active_key
+                    ):
+                        logger.info(
+                            "avatar role switch: %s -> %s", active_key, role
+                        )
+                        active_key = role
+                        active = role_map[role]
+                        last_state = None
+                        force_refresh = True
+
+                now = time.monotonic()
+                if not force_refresh and now - last_checked < interval:
+                    continue
                 device_id = self.esp32.default_device_id
                 if device_id is None:
                     continue
+                last_checked = now
+                force_refresh = False
+
                 result, error = await self.esp32.call_tool(
                     "self.get_device_status", {}, device_id=device_id
                 )
@@ -736,11 +867,33 @@ class Gateway:
                 if not isinstance(level, (int, float)):
                     continue
                 level = int(level)
-                state = (level, charging)
+                powered = charging
+                if not charging:
+                    power_result, power_error = await self.esp32.call_tool(
+                        "self.power.get_external_power_auto_off",
+                        {},
+                        device_id=device_id,
+                    )
+                    power_info = (
+                        None
+                        if power_error
+                        else _tool_text_json(power_result)
+                    )
+                    if (
+                        isinstance(power_info, dict)
+                        and isinstance(power_info.get("discharging"), bool)
+                    ):
+                        powered = (not power_info["discharging"]) or charging
+
+                state = (active_key, level, powered)
                 if state == last_state:
                     continue
 
-                path = avatar["path"]
+                path = active["path"]
+                script = active["script"]
+                directory = os.path.dirname(path)
+                if directory:
+                    os.makedirs(directory, exist_ok=True)
                 tmp = f"{path}.tmp"
                 args = [
                     python_bin,
@@ -750,7 +903,7 @@ class Gateway:
                     "--out",
                     tmp,
                 ]
-                if charging:
+                if powered:
                     args.append("--charging")
                 proc = await asyncio.create_subprocess_exec(
                     *args,
@@ -760,8 +913,9 @@ class Gateway:
                 _out, err = await proc.communicate()
                 if proc.returncode != 0:
                     logger.warning(
-                        "battery avatar generator failed rc=%s: %s",
+                        "avatar generator failed rc=%s script=%s: %s",
                         proc.returncode,
+                        script,
                         err.decode(errors="replace")[-300:],
                     )
                     continue
@@ -775,20 +929,25 @@ class Gateway:
                 )
                 if not loaded.get("ok"):
                     logger.warning(
-                        "battery avatar refresh load failed: device=%s error=%s",
+                        "avatar refresh load failed: device=%s role=%s error=%s",
                         device_id,
+                        active_key,
                         loaded.get("error", loaded),
                     )
                     continue
+                await self._enable_connect_blink(device_id)
                 last_state = state
+                if active_key != "__default__":
+                    self._write_role_avatar_state(state_path, active_key)
                 logger.info(
-                    "battery avatar refreshed: device=%s level=%d%% charging=%s",
-                    device_id, level, charging,
+                    "avatar refreshed: device=%s avatar=%s level=%d%% "
+                    "powered=%s charging=%s",
+                    device_id, active_key, level, powered, charging,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("battery avatar refresh failed: %s", exc)
+                logger.warning("avatar refresh failed: %s", exc)
 
 
     # ---- Over-the-air firmware upgrade ---------------------------------

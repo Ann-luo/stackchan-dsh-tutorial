@@ -124,7 +124,7 @@
 
 `src/stackchan_mcp/` 包含从上游 stackchan-mcp 0.21.0 修改的文件；覆盖到 venv 的 `stackchan_mcp` 包后，主要新增/修改：
 
-- `gateway.py`：随网关自动拉起/停止 `auto_voice.py`、本地 OTA、电池头像刷新；
+- `gateway.py`：随网关自动拉起/停止 `auto_voice.py`、本地 OTA、按角色切换头像 + 电池/充电图标刷新；
 - `capture_server.py`：音频 hook、`/pcm`、`/hands_free_listen`、`/hands_free_wifi_hold`；
 - `stdio_server.py`：MCP 工具、`speak`、`hands_free` 等；
 - `esp32_client.py` / `audio_stream.py`：音视频路、录音槽、listen 回显与打断、点屏停止主动听、安全限位；
@@ -133,7 +133,16 @@
 - `follow_pose_stream.py`：姿态流与安全范围；
 - `audio_input_hook.py` / `capture_server.py` 等设备驱动录音转发。
 
-其他工作区脚本：`auto_voice.py`（语音路由/连续听）、`hands_free_gateway.py`（连续听采集/VAD/中断）、`minimax_tts.py`、`moss_tts.py`、`qwen_tts.py`、`make_cute_avatar.py`（可选头像）、`selfcheck.py`（环境自检）。
+其他工作区脚本：`auto_voice.py`（语音路由/连续听）、`hands_free_gateway.py`（连续听采集/VAD/中断）、`minimax_tts.py`、`moss_tts.py`、`qwen_tts.py`、`make_role_avatar.py`（按角色头像生成模板，复制后改 `SRC`/`DEFAULT_OUT`）、`make_cute_avatar.py`（可选头像）、`selfcheck.py`（环境自检）。
+
+### 7.1 角色头像与电量图标
+
+- `STACKCHAN_AVATAR_ROLE_MAP` 指向 `avatar_roles.json`，把 `voice_state.json` 里的 `role` 映射到生成脚本和 14 帧输出包；
+- 网关的 `_battery_avatar_loop` 每 0.5 秒读角色，角色变为映射内的角色时调用对应脚本 `--battery N --out PATH [--charging]` 生成 14 帧包并 `load_avatar_set`，随后 `set_blink(true)`；
+- `role` 为空或不在映射里时保持上一张；接管开关不影响头像切换；
+- `STACKCHAN_AVATAR_STATE`（默认 `avatar_state.json`）记录上次头像角色，网关重启后尽量恢复；
+- 电量图标按“是否接着外接电源”显示充电闪电：`get_device_info.battery.charging=false` 也可能是满电仍插电，需结合 `self.power.get_external_power_auto_off` 的 `discharging` 判断；生成脚本必须支持 `--charging` 并实际画出闪电；
+- 电量刷新默认每 30 秒一次，只在角色/电量/外接电源变化时重新生成；改 `avatar_roles.json` 需热重启网关，改素材/生成脚本不需要。
 
 ## 8. 关键状态与接口
 
@@ -142,3 +151,4 @@
 - `POST /speak`：朗读一句；忙/队列非空/主动听中返回 409；
 - `POST /hands_free/start|stop`：连续听开关；
 - 设备 WS：8765；音频/采集：8766；OTA：8767。
+- 头像相关文件：`avatar_roles.json`（角色→生成脚本/输出包）、`avatar_state.json`（上次头像角色）；头像图片与生成素材不随仓库分发。

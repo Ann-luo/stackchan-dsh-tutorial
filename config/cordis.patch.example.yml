@@ -68,9 +68,25 @@
           # STACKCHAN_HANDS_FREE_START_DELAY_S: "0.8"
 
           # Optional custom avatar/battery overlay (files are not included in
-          # this repo; uncomment and point to your generated files):
+          # this repo; uncomment and point to your generated files).
+          # The battery script is called as: --battery N --out PATH [--charging].
+          # When --charging is passed, draw the charging indicator on the
+          # battery icon. The gateway decides it from external power, so a
+          # full battery that is still plugged in keeps the indicator.
           # STACKCHAN_AVATAR_SET_PATH: /root/workspace/tools/stackchan-mcp/avatar/your-avatar.rgb565
           # STACKCHAN_AVATAR_SET_MODE: layered
           # STACKCHAN_AVATAR_BATTERY_REFRESH_S: "30"
-          # STACKCHAN_AVATAR_BATTERY_SCRIPT: /root/workspace/tools/stackchan-mcp/make_cute_avatar.py
+          # STACKCHAN_AVATAR_BATTERY_SCRIPT: /root/workspace/tools/stackchan-mcp/make_role_avatar.py
           # STACKCHAN_AVATAR_BATTERY_PYTHON: /usr/bin/python3
+
+          # Optional per-role avatar switching (see config/avatar_roles.example.json).
+          # The gateway polls STACKCHAN_AVATAR_ROLE_STATE for the current role:
+          # - mapped role -> regenerate + load that role's 14-frame pack with the
+          #   current battery and re-enable blink;
+          # - null or unmapped role -> keep the current avatar;
+          # - takeover on/off does not matter: the avatar follows the role.
+          # The last avatar is remembered in STACKCHAN_AVATAR_STATE.
+          # A role's generator script must accept --battery N --out PATH [--charging].
+          # STACKCHAN_AVATAR_ROLE_MAP: /root/workspace/tools/stackchan-mcp/avatar_roles.json
+          # STACKCHAN_AVATAR_ROLE_STATE: /root/workspace/tools/stackchan-mcp/voice_state.json
+          # STACKCHAN_AVATAR_STATE: /root/workspace/tools/stackchan-mcp/avatar_state.json

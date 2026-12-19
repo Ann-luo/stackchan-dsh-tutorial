@@ -1,0 +1,11 @@
+{
+  "_comment": "Map voice_state.json role names to per-role avatar generator scripts and output packs. Copy make_role_avatar.py once per role and adjust its SRC/DEFAULT_OUT. Each generator must accept: --battery N --out PATH [--charging] and write a 14-frame 160x120 RGB565 layered pack (537600 bytes).",
+  "角色A": {
+    "script": "/root/workspace/tools/stackchan-mcp/make_role_a_avatar.py",
+    "out": "/root/workspace/tools/stackchan-mcp/avatar-role-a/stackchan-role-a-layered.rgb565"
+  },
+  "角色B": {
+    "script": "/root/workspace/tools/stackchan-mcp/make_role_b_avatar.py",
+    "out": "/root/workspace/tools/stackchan-mcp/avatar-role-b/stackchan-role-b-layered.rgb565"
+  }
+}
