@@ -34,6 +34,10 @@ from stackchan_mcp.stt.audio_utils import (
     DEVICE_FRAME_DURATION_MS,
     StreamingOpusDecoder,
 )
+from stackchan_mcp.wifi_power_save import (
+    acquire_wifi_power_save,
+    release_wifi_power_save,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +61,24 @@ OWNER = "hands_free"
 DEVICE_LISTEN_TIMEOUT_S = 30.0
 DEVICE_LISTEN_TIMEOUT_MARGIN_S = 2.0
 DEVICE_STOP_ECHO_MAX_FRAMES = 2
+DEVICE_LISTEN_STALE_S = 6.0
 _device_listening_since: float | None = None
 _device_listening_session: str | None = None
+_device_listening_last_attempt: float = 0.0
+_wifi_hold_lease: bool = False
+_wifi_hold_inflight: bool = False
+
+
+def wifi_hold_covers_audio() -> bool:
+    """True while the whole-session Wi-Fi power-save hold is active/pending."""
+    return _wifi_hold_lease or _wifi_hold_inflight
+
+
+def mark_hands_free_stopped() -> None:
+    """Forget the device listening clock when hands-free is stopped externally."""
+    global _device_listening_since, _device_listening_session
+    _device_listening_since = None
+    _device_listening_session = None
 
 
 def _device_stop_is_takeover(
@@ -344,6 +364,7 @@ async def _listen_until_silence(
     stall_seconds: float,
 ) -> dict[str, Any]:
     global _device_listening_since, _device_listening_session
+    global _device_listening_last_attempt
     esp32 = getattr(gateway, "esp32", None)
     if esp32 is None:
         raise RuntimeError("gateway has no ESP32 manager")
@@ -389,17 +410,33 @@ async def _listen_until_silence(
             buffer_frames=False,
         )
         listen_started = False
+        wifi_ps_leased = False
         loop = asyncio.get_running_loop()
         try:
+            if hasattr(esp32, "call_tool") and not wifi_hold_covers_audio():
+                try:
+                    ps = await acquire_wifi_power_save(esp32)
+                    wifi_ps_leased = True
+                    _log(
+                        "wifi-ps-acquire",
+                        ok=ps.get("ok"),
+                        previous=ps.get("previous"),
+                        current=ps.get("current"),
+                    )
+                except Exception as exc:
+                    _log("wifi-ps-acquire-error", error=str(exc))
             started_at = loop.time()
             await esp32.send_listen_state("start", mode="manual")
             listen_started = True
             if (
                 _device_listening_since is None
                 or _device_listening_session != session_id
+                or started_at - _device_listening_last_attempt
+                > DEVICE_LISTEN_STALE_S
             ):
                 _device_listening_since = started_at
                 _device_listening_session = session_id
+            _device_listening_last_attempt = started_at
             await asyncio.sleep(0.05)
             while not vad.done.is_set():
                 now = loop.time()
@@ -494,6 +531,18 @@ async def _listen_until_silence(
                         logger.warning("hands-free listen.stop failed: %s", exc)
                         _log("listen-stop-failed", error=str(exc))
             stop_recording_if_owner(OWNER)
+            if wifi_ps_leased:
+                try:
+                    result = await release_wifi_power_save(
+                        esp32, restore_mode="max_modem"
+                    )
+                    _log(
+                        "wifi-ps-release",
+                        ok=result.get("ok"),
+                        current=result.get("current"),
+                    )
+                except Exception as exc:
+                    _log("wifi-ps-release-error", error=str(exc))
 
 
 async def handle_hands_free_listen(request: web.Request) -> web.Response:
@@ -611,3 +660,68 @@ async def handle_hands_free_listen(request: web.Request) -> web.Response:
             {"ok": False, "error": str(exc)}, status=500
         )
     return web.json_response(result)
+
+
+async def handle_hands_free_wifi_hold(request: web.Request) -> web.Response:
+    """Keep Wi-Fi power-save off for the whole hands-free session."""
+    from stackchan_mcp.capture_server import (
+        GATEWAY_KEY,
+        PCM_TOKEN_KEY,
+        _is_authorized,
+    )
+
+    global _wifi_hold_lease, _wifi_hold_inflight
+    expected = request.app[PCM_TOKEN_KEY]
+    if expected and not _is_authorized(
+        request.headers.get("Authorization", ""), expected
+    ):
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    gateway = request.app.get(GATEWAY_KEY)
+    if gateway is None:
+        return web.json_response(
+            {"ok": False, "error": "gateway is not ready"}, status=503
+        )
+    esp32 = getattr(gateway, "esp32", None)
+    if esp32 is None or not hasattr(esp32, "call_tool"):
+        return web.json_response(
+            {"ok": False, "error": "device does not expose wifi power-save"}
+        )
+
+    body: dict[str, Any] = {}
+    try:
+        if request.can_read_body:
+            raw = await request.read()
+            if raw:
+                value = json.loads(raw)
+                if isinstance(value, dict):
+                    body = value
+    except Exception:
+        body = {}
+    hold = bool(body.get("hold", True))
+    try:
+        if hold:
+            if _wifi_hold_lease:
+                return web.json_response({"ok": True, "held": True})
+            _wifi_hold_inflight = True
+            try:
+                result = await acquire_wifi_power_save(esp32)
+            finally:
+                _wifi_hold_inflight = False
+            _wifi_hold_lease = True
+            _log("wifi-ps-hold", ok=result.get("ok"),
+                 previous=result.get("previous"),
+                 current=result.get("current"))
+            return web.json_response({"ok": True, "held": True, "result": result})
+        if not _wifi_hold_lease:
+            return web.json_response({"ok": True, "held": False})
+        result = await release_wifi_power_save(
+            esp32, restore_mode="max_modem"
+        )
+        _wifi_hold_lease = False
+        _log("wifi-ps-hold-release", ok=result.get("ok"),
+             current=result.get("current"))
+        return web.json_response({"ok": True, "held": False, "result": result})
+    except Exception as exc:
+        return web.json_response(
+            {"ok": False, "error": str(exc)}, status=500
+        )

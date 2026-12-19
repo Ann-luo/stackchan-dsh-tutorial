@@ -90,7 +90,7 @@
   "min_voiced_ms": 120,
   "silence_ms": 900,
   "wait_ms": 12000,
-  "max_speech_ms": 15000,
+  "max_speech_ms": 25000,
   "pre_roll_frames": 5,
   "stall_s": 2.0
 }
@@ -104,7 +104,7 @@
 | `min_voiced_ms` | 整句至少有多少毫秒有效有声才接受 | 低值更宽松；用于过滤极短提示音 |
 | `silence_ms` | 连续静音多久算说完 | 900ms 是作者最终使用的值；中途停顿多可试 1200–1500ms（听起来会稍慢） |
 | `wait_ms` | 单次监听最长等待时间 | 12000ms；超时后重开一轮（用户会感觉“又开始录了”） |
-| `max_speech_ms` | 单句最长录音 | 15000ms |
+| `max_speech_ms` | 单句最长录音 | 25000ms（作者调长后；仍受固件 listening 30 秒自动停限制，不建议直接拉到 30 秒） |
 | `pre_roll_frames` | 起录前保留的帧数 | 5 帧左右，避免吞掉句首 |
 | `stall_s` | 无音频帧多久视为 stall | 2.0s |
 
@@ -115,9 +115,10 @@
 ### 5.1 噪声过滤与长回复保护（`auto_voice.py`）
 
 - **短语气词过滤**：ASR 文本去掉标点后只有 1–2 个字且全是「嗯/哦/啊/哇/呜/诶/哎/哈/喂…」这类纯语气词时，不提交给角色会话，只记 `ignored short interjection`；单句点屏和连续听都生效。正常句子不受影响（如「嗯，知道了。」「可能进不去。」），超过 2 字的重复语气词（如「哦哦哦哦哦」）也不会被拦。
-- **stall 重试**：网关判断 `reason=="stalled"`（默认 `stall_s=2.0` 秒没收到设备音频）时不置 `interrupted`，不结束主动听；`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重新请求监听。只有主动听期间正常收帧时的设备 `listen.stop` 才按点屏抢占结束；网关自己发出的 `listen.stop` 回显、以及固件 30 秒 listening 超时都会被忽略。stall 重试不会发 `listen.stop`。
-- **长回复播放保护**：`/pcm` 返回时音频帧只是发完，设备可能还在播；下一轮 `listen.start` 会清空设备解码队列。`_hands_free_post_playback_delay_s()` 对 4 秒以内的回复保持 `STACKCHAN_HANDS_FREE_POST_PLAYBACK_DELAY_S`（默认 0.6 秒），超过 4 秒的部分每多 1 秒多等 0.3 秒，最多 +1.8 秒（10 秒音频约等 2.4 秒）。如果觉得接话太慢可以调小基础值，但长回复尾部被切的风险会上升。
-- 固件长播放可能自身卡顿（音频任务超时）；若加等待后仍断音，需要改固件或把长回复分段播放，而不是继续加等待。
+- **stall 重试**：网关判断 `reason=="stalled"`（默认 `stall_s=2.0` 秒没收到设备音频）时不置 `interrupted`，不结束主动听，stall 收尾不发 `listen.stop`；`auto_voice.py` 从 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）起指数退避到约 2 秒再请求监听。只有主动听期间正常收帧时设备发来的 `listen.stop` 才按点屏抢占结束；网关自己发出的 `listen.stop` 回显（少于 2 帧）和固件 listening 30 秒超时停听会被忽略。
+- **长回复播放保护**：`/pcm` 返回时音频帧只是发完，设备可能还在播；下一轮 `listen.start` 会清空设备解码队列。`_hands_free_post_playback_delay_s()` 对 4 秒以内的回复保持 `STACKCHAN_HANDS_FREE_POST_PLAYBACK_DELAY_S`（默认 0.6 秒），超过 4 秒的部分每多 1 秒多等 0.4 秒，最多 +3.0 秒（13 秒音频约等 3.6 秒）。如果觉得接话太慢可以调小基础值，但长回复尾部被切的风险会上升。
+- **Wi‑Fi 省电**：设备 `max_modem` 省电带来约 800ms TCP 抖动，是长回复断续/0 帧卡顿的主要原因；`send_pcm_stream` 推流期间和 `hands_free_gateway` 每次采集期间用 `self.wifi.set_power_save none` 租约（已有会话保持时跳过重复租约）；`auto_voice` 在 `/hands_free/start` 和 engaged 时后台调 `POST /hands_free_wifi_hold` 让整个会话保持 `none`，请求异步不阻塞监听、失败每秒重试，退出时显式恢复 `max_modem`。2026-12-19 真机复测：107 字长回复 17.28 秒 / 288 帧全部发完，无 stall/409/device-stop；开启主动听时角色回复播完约 16ms 即进入监听；结束时日志确认 `max_modem`。
+- 固件长播放仍可能自身卡顿（音频任务超时）；关闭 Wi‑Fi 省电后仍可能听到轻微断续/杂音（推流开头无预缓冲或音量 100 失真），先按 `docs/TROUBLESHOOTING.md` 1.7 排查，必要时再抓 115200 串口日志或改固件。
 
 ## 6. 添加新角色/新音色
 

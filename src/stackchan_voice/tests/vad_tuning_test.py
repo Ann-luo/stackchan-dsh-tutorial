@@ -208,6 +208,21 @@ def _run() -> int:
     ) is True
     passed += 1
 
+    # Stopping hands-free externally clears the device listening clock so a
+    # later session does not inherit an old 30s timeout deadline.
+    saved_since = gw._device_listening_since
+    saved_session = gw._device_listening_session
+    try:
+        gw._device_listening_since = 1.0
+        gw._device_listening_session = "test-session"
+        gw.mark_hands_free_stopped()
+        assert gw._device_listening_since is None
+        assert gw._device_listening_session is None
+    finally:
+        gw._device_listening_since = saved_since
+        gw._device_listening_session = saved_session
+    passed += 1
+
     # A missing-audio stall is retryable; only a real device listen.stop
     # (screen tap with streaming frames) ends hands-free. A stall must not
     # send listen.stop, so the firmware can resume streaming into the retry.

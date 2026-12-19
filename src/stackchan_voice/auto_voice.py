@@ -56,10 +56,10 @@ DEFAULT_LLM_URL = "https://api.deepseek.com/v1/chat/completions"
 DEFAULT_LLM_MODEL = "deepseek-chat"
 BACKEND_GENERIC = "generic"
 BACKEND_DSH = "dsh"
-DEFAULT_DSH_URL = "http://127.0.0.1:3080/dsh-voice-bridge-example/say"
+DEFAULT_DSH_URL = "http://127.0.0.1:3080/dsh-voice-bridge-2f7a/say"
 DEFAULT_DSH_TOKEN_FILE = "/root/workspace/tools/dsh-voice-bridge/.token"
 DEFAULT_DSH_SESSIONS_URL = (
-    "http://127.0.0.1:3080/dsh-voice-bridge-example/sessions"
+    "http://127.0.0.1:3080/dsh-voice-bridge-2f7a/sessions"
 )
 DEFAULT_VOICE_STATE_FILE = "/root/workspace/tools/stackchan-mcp/voice_state.json"
 DEFAULT_TAKEOVER_POLICY_FILE = (
@@ -859,8 +859,8 @@ _SHORT_INTERJECTION_CHARS = frozenset(
 def _is_short_interjection(text: str) -> bool:
     """Return True for a bare one- or two-character interjection.
 
-    Background noise (for example a hairdryer) often lands in ASR as a
-    lone 哇/哦/呜. Dropping only such short, content-free results keeps
+    Background noise (for example a hairdryer) often lands in Qwen3-ASR as
+    a lone 哇/哦/呜. Dropping only such short, content-free results keeps
     real speech intact while preventing those noise tokens from becoming a
     user turn in the role's session.
     """
@@ -875,16 +875,16 @@ def _hands_free_post_playback_delay_s(audio_seconds: float) -> float:
     """Give the device's decode queue time to drain before the next listen.
 
     /pcm returns once the last Opus frame is pushed, not when the device
-    finishes playing it. Starting a new listen resets the firmware's
+    finishes playing it.  Starting a new listen resets the firmware's
     decode queue, so a short fixed delay can cut off the tail of a long
-    reply when the device lags behind. Keep the normal 0.6 s turn-around
-    for short replies; add up to the firmware's 40-frame (~2.4 s) queue
-    budget for longer replies.
+    reply when the device lags behind.  Keep the normal 0.6 s turn-around
+    for short replies; add a larger tail-drain margin for longer replies,
+    where device playback lag / firmware stalls have been observed.
     """
     base = _env_float("STACKCHAN_HANDS_FREE_POST_PLAYBACK_DELAY_S", 0.6)
     if base < 0:
         base = 0.0
-    extra = min(1.8, max(0.0, audio_seconds - 4.0) * 0.3)
+    extra = min(3.0, max(0.0, audio_seconds - 4.0) * 0.4)
     return base + extra
 
 
@@ -915,6 +915,81 @@ async def _gateway_listen_utterance(
     if not isinstance(data, dict) or not data.get("ok"):
         raise RuntimeError("hands-free listen returned an error")
     return data
+
+
+def _gateway_wifi_hold_url() -> str:
+    url = _env_str(
+        "STACKCHAN_HANDS_FREE_LISTEN_URL", DEFAULT_HANDS_FREE_LISTEN_URL
+    )
+    suffix = "/hands_free_listen"
+    if url.endswith(suffix):
+        return url[: -len(suffix)] + "/hands_free_wifi_hold"
+    return ""
+
+
+_wifi_hold_desired: bool | None = None
+_wifi_hold_applied: bool | None = None
+_wifi_hold_task: asyncio.Task | None = None
+
+
+async def _post_wifi_hold(
+    session: ClientSession, token: str, hold: bool
+) -> bool:
+    url = _gateway_wifi_hold_url()
+    if not url:
+        return True
+    try:
+        async with session.post(
+            url,
+            json={"hold": bool(hold)},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=ClientTimeout(total=12),
+        ) as resp:
+            raw = await resp.text()
+            ok = False
+            try:
+                data = json.loads(raw)
+                ok = bool(data.get("ok")) and bool(data.get("held")) == bool(hold)
+            except Exception:
+                ok = resp.status == 200
+            logger.info(
+                "hands-free wifi hold %s: HTTP %s %s",
+                hold,
+                resp.status,
+                raw[:160],
+            )
+            return ok
+    except Exception as exc:
+        logger.warning("hands-free wifi hold %s failed: %r", hold, exc)
+        return False
+
+
+async def _wifi_hold_worker(session: ClientSession, token: str) -> None:
+    global _wifi_hold_applied
+    while True:
+        desired = _wifi_hold_desired
+        if desired is None or desired == _wifi_hold_applied:
+            return
+        if getattr(session, "closed", False):
+            logger.warning("hands-free wifi hold worker stopped: session closed")
+            return
+        ok = await _post_wifi_hold(session, token, bool(desired))
+        if ok:
+            _wifi_hold_applied = bool(desired)
+        else:
+            await asyncio.sleep(1.0)
+
+
+def _request_wifi_hold(
+    session: ClientSession, token: str, hold: bool
+) -> None:
+    """Schedule hold on/off in the background; never block listening."""
+    global _wifi_hold_desired, _wifi_hold_task
+    _wifi_hold_desired = bool(hold)
+    if _wifi_hold_task is None or _wifi_hold_task.done():
+        _wifi_hold_task = asyncio.create_task(
+            _wifi_hold_worker(session, token)
+        )
 
 
 async def _hands_free_listen_or_stop(
@@ -967,6 +1042,7 @@ async def _hands_free_loop(
     queue: asyncio.Queue[bytes] = app[QUEUE_KEY]
     engaged = False
     active_session: str | None = None
+    stall_count = 0
     try:
         while hs.get("armed"):
             route = await _resolve_route(session)
@@ -997,6 +1073,7 @@ async def _hands_free_loop(
                     route.get("role"),
                     active_session,
                 )
+                _request_wifi_hold(session, token, True)
 
             hs["status"] = "listening"
             try:
@@ -1006,6 +1083,15 @@ async def _hands_free_loop(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if "another recording slot is active" in str(exc):
+                    # A device-driven (screen-tap) recording grabbed the mic
+                    # while hands-free was retrying. Treat that as the user
+                    # taking over / stopping hands-free instead of spinning
+                    # on 409 until the recording times out.
+                    logger.info(
+                        "hands-free stopped: microphone busy with a device recording"
+                    )
+                    break
                 logger.warning("hands-free listen failed: %s", exc)
                 await asyncio.sleep(1.0)
                 continue
@@ -1036,19 +1122,27 @@ async def _hands_free_loop(
                 break
             if not result.get("speech"):
                 if result.get("reason") == "stalled":
-                    retry_delay = max(
+                    base_delay = max(
                         0.0,
                         _env_float(
                             "STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S", 0.8
                         ),
                     )
+                    retry_delay = min(
+                        2.0, base_delay * (1.5 ** min(stall_count, 4))
+                    )
+                    stall_count += 1
                     logger.info(
-                        "hands-free audio stalled; retrying in %.1fs",
+                        "hands-free audio stalled; retrying in %.1fs (attempt %d)",
                         retry_delay,
+                        stall_count,
                     )
                     await asyncio.sleep(retry_delay)
+                else:
+                    stall_count = 0
                 continue
 
+            stall_count = 0
             pcm = base64.b64decode(str(result.get("pcm") or ""))
             if len(pcm) < 2 * 16000 * 0.2:
                 continue
@@ -1112,6 +1206,7 @@ async def _hands_free_loop(
         hs["status"] = "stopped"
         hs["role"] = None
         hs["session_id"] = None
+        _request_wifi_hold(session, token, False)
         logger.info("hands-free loop ended")
 
 
@@ -1121,6 +1216,10 @@ def _arm_hands_free(app: web.Application) -> None:
     if isinstance(stop_event, asyncio.Event):
         stop_event.clear()
     hs["armed"] = True
+    session = app.get(SESSION_KEY)
+    token = app.get("token")
+    if session is not None and token:
+        _request_wifi_hold(session, token, True)
     task: asyncio.Task | None = app.get(HANDS_FREE_TASK_KEY)
     if task is None or task.done():
         session = app.get(SESSION_KEY)
@@ -1378,6 +1477,11 @@ async def _handle_hands_free_stop(request: web.Request) -> web.Response:
         stop_event = hs.get("stop_event")
         if isinstance(stop_event, asyncio.Event):
             stop_event.set()
+    if was_active:
+        logger.info(
+            "hands-free stop requested (session=%s)",
+            hs.get("session_id") if isinstance(hs, dict) else None,
+        )
     if (
         was_active
         and request.app.get(SESSION_KEY) is not None
@@ -1668,9 +1772,9 @@ async def _serve() -> None:
     app = create_app(token)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, host, port)
 
     while True:
+        site = web.TCPSite(runner, host, port)
         try:
             await site.start()
             break

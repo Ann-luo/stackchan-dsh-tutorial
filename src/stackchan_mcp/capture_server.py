@@ -552,9 +552,15 @@ def create_capture_app(
         _hands_free_dir = "/root/workspace/tools/stackchan-mcp"
         if _hands_free_dir not in sys.path:
             sys.path.insert(0, _hands_free_dir)
-        from hands_free_gateway import handle_hands_free_listen
+        from hands_free_gateway import (
+            handle_hands_free_listen,
+            handle_hands_free_wifi_hold,
+        )
 
         app.router.add_post("/hands_free_listen", handle_hands_free_listen)
+        app.router.add_post(
+            "/hands_free_wifi_hold", handle_hands_free_wifi_hold
+        )
     except Exception as exc:
         logger.warning("hands-free listen route not installed: %s", exc)
     return app

@@ -82,13 +82,14 @@
 - 每一轮：
   1. 调网关 `8766/hands_free_listen`，网关下发 `listen.start`，实时解码设备上传的 Opus 帧；
   2. 网关内能量 VAD 判断说话起止；
-  3. 一句话结束后返回 PCM（或返回无语音/超时）；`stalled`（无音频帧）只重试、不结束主动听；设备主动 `listen.stop` 才结束；
-  4. `auto_voice` 做 ASR，丢弃 1–2 字纯语气词（如「哇」「哦」），再送 DSH → TTS → 播放；短回复后等约 0.6 秒，长于 4 秒的回复按音频时长最多多等 1.8 秒，再开下一轮（避免下一轮 `listen.start` 清空设备未播完的解码队列）；
+  3. 一句话结束后返回 PCM（或返回无语音/超时）；`stalled`（无音频帧）只重试、不结束主动听，重试间隔 0.8 秒起指数退避到约 2 秒；stall 收尾不发 `listen.stop`；只有主动听期间正常收帧时设备发来的 `listen.stop` 才算用户点屏抢占；
+  4. `auto_voice` 做 ASR，丢弃 1–2 字纯语气词（如「哇」「哦」），再送 DSH → TTS → 播放；短回复后等约 0.6 秒，长于 4 秒的回复按音频时长每多 1 秒多等 0.4 秒、最多多等 3.0 秒，再开下一轮（避免下一轮 `listen.start` 清空设备未播完的解码队列）；
 - 结束：语音口令（ASR 文本匹配「关闭主动听」等）或 `hands_free(action="stop")`；
 - **回声/回显处理**：
   - 固件在收到服务端 `listen.start` 进入监听时，会再回发一个 `listen.start` 回显；网关不会把这个回显当作“用户抢麦”；
-  - 用户监听中点屏时，固件发的是 `listen.stop`；网关据此中断 hands-free 并释放录音槽；
-  - 设备会回显服务端的 `listen.stop`，且固件 listening 满 30 秒会自动 `StopListening`；网关会忽略这两种假停听，只有主动听期间正常收帧时的设备 `listen.stop` 才按点屏抢占结束。stall 重试时网关不发 `listen.stop`，避免触发回显；
+  - 用户监听中点屏时，固件发的是 `listen.stop`；网关据此中断 hands-free 并释放录音槽；但固件也会回显服务端发出的 `listen.stop`（约 50ms 后）， listening 满 30 秒也会自行 `StopListening` 发 `listen.stop`——网关忽略少于 2 帧的回显停听和临近 30 秒的超时停听；
+  - 主动听已 armed/engaged 时，如果设备因卡顿回到 Idle、屏幕点按触发设备自发 `listen.start`，网关会先查 `auto_voice /health` 的 `hands_free.armed`：为真则不启动单次录音，直接调 `/hands_free/stop` 并下发 `listen.stop`；
+  - **Wi‑Fi 省电**：设备 `max_modem` 省电会带来约 800ms TCP 抖动；TTS `/pcm` 推流和主动听采集期间用 `wifi.set_power_save none` 租约（已有会话保持/pending 时跳过重复租约），`auto_voice` 在 armed/engaged 时后台调 `POST /hands_free_wifi_hold` 让整个会话保持 `none`（异步请求、失败每秒重试，不阻塞监听），退出时显式恢复 `max_modem`；2026-12-19 真机复测：回复播完约 16ms 即进入监听，107 字长回复 17.28 秒 / 288 帧全部发完，无 stall/409，结束恢复 `max_modem`；但长回复仍可能有轻微断续/杂音，见 `docs/TROUBLESHOOTING.md` 1.7；
 - VAD 参数热读 `hands_free_tuning.json`；当前默认见 README，设计目标是在灵敏度和抗噪之间偏向“先听得见”（阈值 350、连续 2 帧、静音 900ms）。
 
 ### 4.3 语音口令兜底
@@ -121,13 +122,14 @@
 
 ## 7. 自定义补丁位置
 
-`src/stackchan_mcp/` 包含从上游 stackchan-mcp 0.21.0 修改的 13 个文件；覆盖到 venv 的 `stackchan_mcp` 包后，主要新增/修改：
+`src/stackchan_mcp/` 包含从上游 stackchan-mcp 0.21.0 修改的文件；覆盖到 venv 的 `stackchan_mcp` 包后，主要新增/修改：
 
 - `gateway.py`：随网关自动拉起/停止 `auto_voice.py`、本地 OTA、电池头像刷新；
-- `capture_server.py`：音频 hook、`/pcm`、`/hands_free_listen`；
+- `capture_server.py`：音频 hook、`/pcm`、`/hands_free_listen`、`/hands_free_wifi_hold`；
 - `stdio_server.py`：MCP 工具、`speak`、`hands_free` 等；
-- `esp32_client.py` / `audio_stream.py`：音视频路、录音槽、listen 回显与打断、安全限位；
-- `stt/*`、`tts/*`：阿里云 ASR / DeepSeek TTS 等适配；
+- `esp32_client.py` / `audio_stream.py`：音视频路、录音槽、listen 回显与打断、点屏停止主动听、安全限位；
+- `stt/*`、`tts/*`：阿里云 ASR / DeepSeek TTS 等适配；`tts/orchestrator.py` 的 `send_pcm_stream` 会临时关闭设备 Wi‑Fi 省电；
+- `wifi_power_save.py`：Wi‑Fi 省电 ref-count 租约；`release_wifi_power_save` 支持显式 `restore_mode`（语音链路传 `max_modem`）；
 - `follow_pose_stream.py`：姿态流与安全范围；
 - `audio_input_hook.py` / `capture_server.py` 等设备驱动录音转发。
 

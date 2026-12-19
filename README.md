@@ -251,15 +251,16 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
     "min_voiced_ms": 120,
     "silence_ms": 900,
     "wait_ms": 12000,
-    "max_speech_ms": 15000,
+    "max_speech_ms": 25000,
     "pre_roll_frames": 5,
     "stall_s": 2.0
   }
   ```
 - 短促噪声会被过滤：ASR 结果去掉标点后只有 1–2 个字且全是「嗯/哦/啊/哇/呜/诶/哎/哈/喂…」这类语气词时，`auto_voice.py` 不会把它送进角色会话，而是记日志后继续听（单句录音和连续听都生效）。注意它只挡纯短语气词，噪声若被识别成更长的乱句仍可能通过。
-- 连续听等待设备音频超过 `stall_s`（默认 2 秒）时不再结束主动听：`auto_voice.py` 等 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）后重试；只有主动听期间正常收帧时的设备 `listen.stop`（点屏）才算抢占并结束（网关自己发出的 `listen.stop` 回显、固件 30 秒 listening 超时会被忽略）。
-- 长回复保护：`/pcm` 返回只代表音频帧已发完，设备可能还在播放；固件在开始新的聆听时清空解码队列，所以 `auto_voice.py` 在短回复后保持 0.6 秒间隔，回复长于 4 秒时按音频时长多等最多 1.8 秒（例如 10 秒回复约等 2.4 秒）。
-- 仍存在的小毛病：说话中途停顿超过 0.9 秒可能提前收尾；长回复若遇到固件长播放卡顿仍可能断音（等待时间已尽量放宽）。想改停顿可先把 `silence_ms` 调到 1200–1500 试；见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+- 连续听等待设备音频超过 `stall_s`（默认 2 秒）时不再结束主动听：`auto_voice.py` 从 0.8 秒起指数退避（约 2 秒封顶）重试；stall 收尾不发 `listen.stop`，设备保持 listening。网关会忽略自己的 `listen.stop` 回显（少于 2 帧）和固件 listening 30 秒超时，只有正常收帧时的设备 `listen.stop` 才算点屏抢占。
+- 长回复保护：`/pcm` 返回只代表音频帧已发完，设备可能还在播放；固件在开始新的聆听时清空解码队列，所以 `auto_voice.py` 在短回复后保持 0.6 秒间隔，回复长于 4 秒时按音频时长每多 1 秒多等 0.4 秒、最多 3.0 秒（13 秒回复约等 3.6 秒）。
+- **Wi‑Fi 省电**：设备 `max_modem` 省电会造成约 800ms TCP 抖动，是长回复断续/0 帧卡顿的主要原因；播放和主动听期间会临时用设备工具 `self.wifi.set_power_save none`，主动听整段会话通过 `POST /hands_free_wifi_hold` 保持关闭（后台异步请求、失败自动重试，不阻塞开麦；开启主动听不再干等约 3 秒），结束显式恢复 `max_modem`。2026-12-19 真机复测：107 字长回复 17.28 秒/288 帧全部发完，无 stall/409/device-stop，结束后日志 `wifi-ps-hold-release current=max_modem`。
+- 仍存在的小毛病：说话中途停顿超过 0.9 秒可能提前收尾；长回复偶发轻微断续/杂音（作者 17 秒长回复实测有一点，帧都发完、TTS 源无明显断点；可能是推流开头没有预缓冲或音量 100 小喇叭失真，当前未改，可先降音量试或加 0.3–0.5 秒预缓冲）；若设备端仍偶发断音/0 帧，需要抓固件串口日志或改固件。想改停顿可先把 `silence_ms` 调到 1200–1500 试；见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 
 ### 6.3 摸头与主动开口
 

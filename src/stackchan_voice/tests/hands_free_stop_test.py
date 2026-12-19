@@ -219,8 +219,9 @@ async def main() -> int:
     old_post_delay = os.environ.pop(post_delay_key, None)
     try:
         assert abs(auto_voice._hands_free_post_playback_delay_s(2.0) - 0.6) < 1e-6
-        assert abs(auto_voice._hands_free_post_playback_delay_s(5.0) - 0.9) < 1e-6
-        assert abs(auto_voice._hands_free_post_playback_delay_s(10.24) - 2.4) < 1e-6
+        assert abs(auto_voice._hands_free_post_playback_delay_s(5.0) - 1.0) < 1e-6
+        assert abs(auto_voice._hands_free_post_playback_delay_s(10.24) - 3.096) < 1e-6
+        assert abs(auto_voice._hands_free_post_playback_delay_s(13.44) - 3.6) < 1e-6
     finally:
         if old_post_delay is not None:
             os.environ[post_delay_key] = old_post_delay

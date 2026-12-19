@@ -33,6 +33,10 @@ from .audio_utils import (
 )
 from .base import EngineRegistry, get_registry
 from .emoji_expression import detect_emoji_face, strip_emoji_for_plain_tts
+from ..wifi_power_save import (
+    acquire_wifi_power_save,
+    release_wifi_power_save,
+)
 
 if TYPE_CHECKING:
     from ..gateway import Gateway
@@ -698,7 +702,7 @@ async def send_pcm_audio(
     }
 
 
-async def send_pcm_stream(
+async def _send_pcm_stream_inner(
     gateway: "Gateway",
     pcm_chunks: AsyncIterator[bytes],
     *,
@@ -989,3 +993,71 @@ async def send_pcm_stream(
         "frame_duration_ms": DEVICE_FRAME_DURATION_MS,
         "duration_ms": duration_ms,
     }
+
+
+async def send_pcm_stream(
+    gateway: "Gateway",
+    pcm_chunks: AsyncIterator[bytes],
+    *,
+    source_rate: int = DEVICE_SAMPLE_RATE,
+    source_label: str = "stream",
+) -> dict[str, Any]:
+    """Push streamed TTS audio with Wi-Fi power-save temporarily disabled.
+
+    The device's default modem sleep adds DTIM-cycle TCP jitter (~800 ms),
+    which can make a long TTS stream arrive in bursts, fill the firmware's
+    decode queue and block its WebSocket receive task. Acquire the same
+    ref-counted stream-mode lease the pose/LED followers use while audio is
+    being pushed, then restore the previous mode.
+    """
+    leased = False
+    covered_by_hands_free = False
+    try:
+        from hands_free_gateway import wifi_hold_covers_audio
+
+        covered_by_hands_free = wifi_hold_covers_audio()
+    except Exception:
+        covered_by_hands_free = False
+    esp32 = getattr(gateway, "esp32", None) if gateway is not None else None
+    if (
+        esp32 is not None
+        and hasattr(esp32, "call_tool")
+        and not covered_by_hands_free
+    ):
+        try:
+            ps = await acquire_wifi_power_save(esp32)
+            leased = True
+            logger.info(
+                "send_pcm_stream: wifi power-save lease source=%s ok=%s previous=%s current=%s",
+                source_label,
+                ps.get("ok"),
+                ps.get("previous"),
+                ps.get("current"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "send_pcm_stream: wifi power-save lease failed: %s", exc
+            )
+    try:
+        return await _send_pcm_stream_inner(
+            gateway,
+            pcm_chunks,
+            source_rate=source_rate,
+            source_label=source_label,
+        )
+    finally:
+        if leased:
+            try:
+                restored = await release_wifi_power_save(
+                    esp32, restore_mode="max_modem"
+                )
+                logger.info(
+                    "send_pcm_stream: wifi power-save restored source=%s ok=%s current=%s",
+                    source_label,
+                    restored.get("ok"),
+                    restored.get("current"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "send_pcm_stream: wifi power-save restore failed: %s", exc
+                )

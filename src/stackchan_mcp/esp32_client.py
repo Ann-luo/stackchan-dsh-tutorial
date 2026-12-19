@@ -938,6 +938,62 @@ class ESP32Manager:
             401, "Unauthorized", websockets.datastructures.Headers()
         )
 
+    def _auto_voice_endpoint(self, suffix: str) -> str:
+        """Derive a local auto-voice HTTP endpoint from STACKCHAN_AUDIO_HOOK_URL."""
+        url = self._audio_hook_url or ""
+        if not url.endswith("/voice"):
+            return ""
+        return url[: -len("/voice")] + suffix
+
+    async def _auto_voice_hands_free_active(self) -> bool:
+        """Ask auto_voice whether hands-free listening is currently armed."""
+        url = self._auto_voice_endpoint("/health")
+        if not url:
+            return False
+        try:
+            import aiohttp
+
+            headers = (
+                {"Authorization": f"Bearer {self._audio_hook_token}"}
+                if self._audio_hook_token
+                else {}
+            )
+            timeout = aiohttp.ClientTimeout(total=0.8)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        return False
+                    data = await resp.json(content_type=None)
+            hands_free = data.get("hands_free") if isinstance(data, dict) else None
+            return bool(isinstance(hands_free, dict) and hands_free.get("armed"))
+        except Exception as exc:
+            logger.debug("auto-voice hands-free state check failed: %s", exc)
+            return False
+
+    async def _notify_auto_voice_hands_free_stop(self) -> None:
+        """Tell auto_voice to drop hands-free mode after a device tap."""
+        url = self._auto_voice_endpoint("/hands_free/stop")
+        if not url:
+            return
+        try:
+            import aiohttp
+
+            headers = (
+                {"Authorization": f"Bearer {self._audio_hook_token}"}
+                if self._audio_hook_token
+                else {}
+            )
+            timeout = aiohttp.ClientTimeout(total=2.0)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, headers=headers) as resp:
+                    await resp.read()
+                    logger.info(
+                        "device tap during hands-free: auto-voice stop status=%s",
+                        resp.status,
+                    )
+        except Exception as exc:
+            logger.warning("auto-voice hands-free stop request failed: %s", exc)
+
     async def _handler(self, ws: ServerConnection) -> None:
         """Handle an incoming ESP32 WebSocket connection.
 
@@ -1084,13 +1140,44 @@ class ESP32Manager:
                                     session_id,
                                 )
                         else:
-                            start_recording(session_id)
-                            self._device_driven_session_id = session_id
-                            logger.info(
-                                "device-driven listen started: "
-                                "session=%s mode=%s",
-                                session_id, data.get("mode", ""),
-                            )
+                            # A screen tap while the device is Idle reaches
+                            # the gateway as a device-driven listen.start.
+                            # If hands-free is armed/engaged (e.g. after a
+                            # long-reply stall the firmware lost its
+                            # listening state), the user's tap means "stop
+                            # hands-free", not "start a separate single-tap
+                            # recording". Starting that recording used to
+                            # steal the mic slot (409 busy), and its upload
+                            # was then discarded while hands-free was busy,
+                            # so even "关闭主动听" could not get through.
+                            if await self._auto_voice_hands_free_active():
+                                logger.info(
+                                    "device tap while hands-free armed: "
+                                    "stopping hands-free session=%s",
+                                    session_id,
+                                )
+                                await self._notify_auto_voice_hands_free_stop()
+                                try:
+                                    await connection.send_listen_state("stop")
+                                except Exception as exc:
+                                    logger.warning(
+                                        "failed to send listen.stop after tap: %s",
+                                        exc,
+                                    )
+                                try:
+                                    import hands_free_gateway as _hfg
+
+                                    _hfg.mark_hands_free_stopped()
+                                except Exception:
+                                    pass
+                            else:
+                                start_recording(session_id)
+                                self._device_driven_session_id = session_id
+                                logger.info(
+                                    "device-driven listen started: "
+                                    "session=%s mode=%s",
+                                    session_id, data.get("mode", ""),
+                                )
                     elif state == "stop":
                         if self._device_driven_session_id == session_id:
                             self._device_driven_session_id = None

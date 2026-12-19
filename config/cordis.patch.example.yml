@@ -60,7 +60,7 @@
 
           # --- Continuous listening / VAD (tuning file overrides these) ----
           STACKCHAN_HANDS_FREE_WAIT_MS: "12000"
-          STACKCHAN_HANDS_FREE_MAX_MS: "15000"
+          STACKCHAN_HANDS_FREE_MAX_MS: "25000"
           STACKCHAN_HANDS_FREE_SILENCE_MS: "900"
           STACKCHAN_HANDS_FREE_RMS_THRESHOLD: "350"
           STACKCHAN_HANDS_FREE_HTTP_TIMEOUT: "45"

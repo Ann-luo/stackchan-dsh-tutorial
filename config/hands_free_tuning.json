@@ -5,7 +5,7 @@
   "min_voiced_ms": 120,
   "silence_ms": 900,
   "wait_ms": 12000,
-  "max_speech_ms": 15000,
+  "max_speech_ms": 25000,
   "pre_roll_frames": 5,
   "stall_s": 2.0
 }

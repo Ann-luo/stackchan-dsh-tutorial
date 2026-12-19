@@ -8,8 +8,7 @@
 
 - 现象：说/打字开启主动听后立刻停；
 - 原因：网关下发 `listen.start` 后，设备进入监听会回发一个 `listen.start` 回显；早期实现把任何设备 `listen.start` 都当成“用户点屏抢麦”；
-- 修复/现状：`esp32_client.py` 在连续听占用录音槽时忽略 `listen.start` 回显；只有设备主动发 `listen.stop`（监听中点屏）才请求中断并释放麦克风；
-- 补充：设备在监听中回发的 `listen.stop` 也可能是网关自己的回显；只有当前采集已收到音频帧且不是固件 30 秒超时的 `listen.stop` 才按点屏抢占处理（见 1.6）；
+- 修复/现状：`esp32_client.py` 在连续听占用录音槽时忽略 `listen.start` 回显；设备 `listen.stop` 也会被固件回显（约 50ms 后，落在下一次监听刚开始、还没帧的时候），固件 listening 满 30 秒还会自己发 `listen.stop`；网关把少于 2 帧的停听和临近 30 秒超时的停听都忽略，只有主动听期间正常收帧时的设备 `listen.stop` 才按点屏抢占处理；
 - 若复现：查看网关日志是否出现 `device-driven listen.start interrupted hands-free` 之类的旧日志，确认代码版本。
 
 ### 1.2 说完一句话它不收尾，12 秒后重新开录
@@ -36,16 +35,27 @@
 
 - 修复后监听中点屏会让设备发 `listen.stop`，网关中断连续听并释放录音槽；
 - 如果仍然失效，检查是否有多套网关/语音进程同时占用麦克风（见 4.1）或录音槽没释放。
+- 补充：主动听期间设备因卡顿回到 Idle 时，点屏可能被固件当成“开始单次录音”。现在网关收到无录音槽的设备 `listen.start` 会先查 `auto_voice /health` 的 `hands_free.armed`：为真就直接调 `/hands_free/stop`、下发 `listen.stop`，不启动单次录音；`auto_voice` 遇到 409「another recording slot is active」也会退出主动听，不会一秒一次空转。
 
 ### 1.6 长回复说到一半断掉，或者主动听自己结束
 
 - 现象：角色回复较长（例如 10 秒左右）时声音中断；之后 `auto-voice.log` 出现 `hands_free stopped: microphone was taken over (stalled)`，主动听在用户关闭前就结束了；
 - 原因一：网关 `/pcm` 返回时只代表 171 帧等音频已按实时节奏发完，不代表设备已经播完；固件在重新开始聆听时会调用 `EnableVoiceProcessing(true)` → `ResetDecoder()` 清空播放队列，如果马上发 `listen.start`，可能切掉长回复尾部；
 - 原因二：旧逻辑把 `stall`（2 秒收不到设备音频帧）也置为 `interrupted=true`，`auto_voice` 把它当成“麦克风被抢”，直接结束整段主动听；
-- 原因三：设备会回显网关发出的 `listen.stop`（约 50ms 后到达），以及固件 listening 满 30 秒会自行 `StopListening` 并回发 `listen.stop`；旧逻辑把这两种也当成用户点屏抢占，直接结束主动听；
-- 修复/现状：`hands_free_gateway.py` 忽略少于 2 帧的回显停听和临近 30 秒的固件超时停听；stall 收尾不再发 `listen.stop`，保持设备 listening 等下一次重试；真正流帧时用户点屏仍会抢占。`auto_voice.py` 收到 `reason=="stalled"` 后等待 `STACKCHAN_HANDS_FREE_STALL_RETRY_DELAY_S`（默认 0.8 秒）再试；长于 4 秒的回复播放后按音频时长追加等待（最多 +1.8 秒）；
-- 说明：固件长播放本身可能卡顿（固件注释也提到长播放时音频任务超时）；若仍断音，需要分段播放或改固件，不能只靠加等待解决；
+- 原因三：设备会回显网关发出的 `listen.stop`，以及固件 listening 满 30 秒会自行 `StopListening` 并回发 `listen.stop`；旧网关把这两种也当用户点屏抢占，直接结束主动听；
+- 修复/现状：`hands_free_gateway.py` 的 `stalled` 不再置 `interrupted`，stall 收尾也不再发 `listen.stop`（设备保持 listening，下一次重试继续收帧）；忽略少于 2 帧的停听回显和临近 30 秒的固件超时停听。`auto_voice.py` 对 `stalled` 从 0.8 秒起指数退避（上限约 2 秒，日志带 attempt 次数）；长于 4 秒的回复播放后按音频时长追加等待（每多 1 秒 +0.4 秒，最多 +3.0 秒）；
+- 说明：固件长播放本身可能卡顿（固件注释也提到长播放时音频任务超时）；若改动后仍断续，先看 1.7 的 Wi‑Fi 省电排查，再考虑改固件/抓串口日志；
 - 如果打字/语音关闭时只听到一句很短的「好，关了。」：说明主动听在关闭请求前已经因 `stalled` 结束了，这是关闭确认句，不是长回复续播；现在 stall 会自动重试，应不会再提前结束。
+
+### 1.7 长回复声音断续，卡一会儿冒出几个字
+
+- 现象：回复语音断断续续；`auto-voice.log` 里 `hands-free played reply` 显示音频帧已全部发完，没有 `stalled`、409 或 `device-stop`（不是收帧失败或主动听结束）；
+- 原因：机器人 Wi‑Fi 省电模式可能是 `max_modem`，modem sleep 的 DTIM 周期会带来约 800ms 的 TCP 抖动；上游固件的 `self.wifi.set_power_save` 工具说明里也写了这一点。上游只在姿态/灯带流里临时设 `none`，语音播放/监听原本没设；
+- 修复/现状：`send_pcm_stream` 播放 TTS 期间临时 `acquire_wifi_power_save`；`hands_free_gateway.py` 每次采集也临时关闭（会话 hold 已生效或请求中时跳过，避免重复租约阻塞）；`auto_voice.py` 在 `/hands_free/start` 和 engaged 时后台调用 `POST /hands_free_wifi_hold`，整个主动听会话保持 `none`，请求异步不阻塞监听、失败每秒重试，退出时 release 显式恢复 `max_modem`。日志可见 `wifi-ps-hold` / `wifi-ps-acquire` / `wifi-ps-release`（正常空闲时 `previous=max_modem current=none`）；
+- 注意：释放时必须显式指定恢复模式 `max_modem`。固件自己的音频通道切换可能把设备设成 `none`，此时租约记录的 `previous` 会变成 `none`，按 `previous` 恢复会把设备一直留在 `none`（虽不卡但更费电）。
+- 12-19 真机复测：`/hands_free_wifi_hold` hold=true 返回 `previous=max_modem / current=none`，hold=false 返回 `current=max_modem`；主动听期间日志 `wifi-ps-hold` 生效、结束后 `wifi-ps-hold-release current=max_modem`。107 字长回复 17.28 秒 / 288 帧全部发完，无 stall/409/device-stop；开启主动听时角色回复播完约 16ms 后即进入监听（不再干等约 3 秒）。
+- 但仍可能听到轻微断续/杂音：`send_pcm_stream` 按 60ms/帧实时节奏推流、开头没有预缓冲，手机或热点抖动超过约 60ms 就会断音（Opus 丢帧的补偿听起来像杂音）；设备音量 100 时小喇叭也可能失真。可以先降低音量试试；若仍有，可考虑开头先多发几帧建立 0.3–0.5 秒缓冲（会略增延迟），或接电脑抓 115200 串口日志查固件。
+- 若仍断续且不是以上情况：说明可能是设备端播放/解码链路或固件的音频任务问题；这时需要接电脑抓 115200 串口日志，再考虑改固件刷机。
 
 ## 2. 打字/语音开关相关
 
@@ -125,6 +135,7 @@
 - 检查主机热点/局域网 IP 是否改变（示例配置中的 `192.168.1.100` 需替换为真实 IP）；
 - 检查端口 8765/8766/8767/8768 是否监听；
 - 检查 `auto_voice.py` 是否由网关拉起（`ps` 查看）；如没有，看网关日志 / `cordis.patch.yml` 的 `STACKCHAN_AUTO_VOICE_AUTOSTART`；
+- 若手机热点尚未开启或绑定 IP 不在，`auto_voice.py` 会每 15 秒重建站点重试绑定，不会直接退出；开热点/IP 恢复后会自动监听（旧版重试会触发 aiohttp “Site already registered” 崩溃）；
 - 设备热点密码/SSID 变更后可能需要重新配网；
 - 如果设备连上了热点，但串口一直 `Activating...`、屏幕显示 xiaozhi.me 激活码：检查配网页 Advanced 的 Custom OTA URL 是否指向 `http://<HOST_IP>:8767/xiaozhi/ota/`，以及主机 `STACKCHAN_LOCAL_OTA_HOST` 是否绑定到机器人能访问的热点 IP。只填 WebSocket URL/token 不够。
 
@@ -137,7 +148,7 @@
 
 ### 5.1 升级 stackchan-mcp 后功能失效
 
-- `pip install`/升级会覆盖 `site-packages/stackchan_mcp`；本项目修改了 13 个文件，需要重新备份并覆盖 `src/stackchan_mcp/` 下的对应文件；
+- `pip install`/升级会覆盖 `site-packages/stackchan_mcp`；本项目修改了多个文件，需要重新备份并覆盖 `src/stackchan_mcp/` 下的对应文件；
 - 升级前记录版本（本项目基线 `stackchan-mcp 0.21.0`）；升级后跑自检并测试；
 - 上游更新后接口可能变化，覆盖前先对照 diff。
 
@@ -161,7 +172,7 @@
 
 - 无字幕；
 - 1–2 字纯语气词（「哇」「哦」等）已过滤；更长的噪声乱句仍可能通过（未上本地 VAD 模型）；
-- 长回复在固件长播放卡顿时仍可能断音；等待时间已加长，未完全根治。长回复后的 0 帧卡顿属于设备侧音频链路问题，网关现在保留 stall 重试并在设备恢复后继续收帧，不会因回显/30 秒超时误结束；固件卡顿本身未根治；
+- 长回复卡顿已针对 Wi‑Fi 省电做了临时关闭（含整段主动听保持）；如果设备端仍偶发断音/0 帧，属于固件音频链路，需要抓串口日志或改固件；
 - 说话停顿超过 0.9 秒可能提前收尾；
 - 同一时间只服务一个当前接管角色；
 - 依赖主机常开（手机/电脑）；主机重启后设备需要重新连网关；
