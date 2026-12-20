@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Build a 14-frame layered avatar pack from a folder of 12 source images.
+"""Build a 24-frame (16-face) layered avatar pack from a folder of source images.
 
 Draws a small battery icon + percentage in the top-right corner (over the
 black background away from the head) so the gateway battery-refresh loop can
 regenerate the pack with the latest device level.
 
 Output: 160x120 RGB565 little-endian, 14 frames:
-face 6 (idle/happy/thinking/sad/surprised/embarrassed)
+faces 16 (slots 0..5 built-in + 10 extra slots extra1..extra10, fallback base.png)
 + eyes 3 (open/half/closed)
-+ mouth 5 (line/half/open/e/u)
-Total 537,600 bytes.
++ mouths 5 (line/half/open/e/u)
+Total 24 frames = 921,600 bytes.
 
 Copy this file once per role, adjust SRC and DEFAULT_OUT, and point
 ``avatar_roles.json`` at each copy. The CLI contract required by the gateway is:
@@ -108,10 +108,17 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
 
-    # 14-frame order: face 6 + eyes 3 + mouth 5
+    # 24-frame order: faces 16 (6 built-in + 10 extra slots) + eyes 3 + mouths 5
+    # Extra slots 6..15 use extra1.png..extra10.png when present, otherwise
+    # fall back to base.png so the slot still renders while art is undecided.
     layout = [
         ("base.png",), ("happy.png",), ("thinking.png",), ("sad.png",),
         ("surprised.png",), ("shy.png",),
+    ]
+    for slot in range(6, 16):
+        extra = SRC / f"extra{slot - 5}.png"
+        layout.append((extra.name if extra.exists() else "base.png",))
+    layout += [
         ("base.png",), ("eyes_half.png",), ("eyes_closed.png",),
         ("base.png",), ("mouth_half.png",), ("mouth_open.png",),
         ("mouth_e.png",), ("mouth_u.png",),
@@ -121,7 +128,7 @@ def main() -> None:
         im = to160(SRC / name)
         draw_battery(ImageDraw.Draw(im), args.battery, args.charging)
         raw += pack(im)
-    assert len(raw) == 14 * W * H * 2, len(raw)
+    assert len(raw) == 24 * W * H * 2, len(raw)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(raw)
     print(f"wrote {args.out} {len(raw)} bytes battery={args.battery}% charging={args.charging}")

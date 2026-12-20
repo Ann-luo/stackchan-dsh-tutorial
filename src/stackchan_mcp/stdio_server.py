@@ -38,12 +38,91 @@ FOLLOW_LED_WS2812_TARGETS = {"port_b", "port_c"}
 FOLLOW_LED_TARGET_ERROR = "target must be 'base_ring', 'port_b', or 'port_c'"
 WS2812_COLOR_ORDERS = {"grb", "rgb"}
 WS2812_COLOR_ORDER_ERROR = "color_order must be 'grb' or 'rgb'"
+# Built-in avatar faces mapped by the firmware by name. Extra dynamic slots
+# 6..15 are addressed by index (self.display.set_avatar_slot) and can carry
+# arbitrary user-chosen aliases from avatar_faces.json.
+AVATAR_BUILTIN_FACES = ("idle", "happy", "thinking", "sad", "surprised", "embarrassed")
+AVATAR_FACES_PATH_ENV = "STACKCHAN_AVATAR_FACES_PATH"
+AVATAR_MIN_EXTRA_SLOT = 6
+AVATAR_MAX_SLOT = 15
 # Process-local init state. Re-running a Port B/C WS2812 init call updates the
 # selected order for that port; no persistence is needed across gateway restarts.
 _WS2812_COLOR_ORDER_BY_PORT = {
     "port_b": "grb",
     "port_c": "grb",
 }
+
+
+def _load_avatar_face_aliases() -> dict[str, dict[str, Any]]:
+    """Read optional extra-face aliases (slot 6..15) from JSON.
+
+    Path: ``STACKCHAN_AVATAR_FACES_PATH`` if set, else ``avatar_faces.json``
+    in the gateway process working directory. Format::
+
+        {"faces": {"speechless": {"slot": 6, "desc": "无语"},
+                   "smirk": 7}}
+
+    (a bare name -> slot/int mapping is also accepted, with or without the
+    outer "faces" key). Invalid entries are ignored so a typo never breaks
+    the built-in faces.
+    """
+    raw_path = os.getenv(AVATAR_FACES_PATH_ENV, "").strip()
+    path = os.path.expanduser(raw_path) if raw_path else os.path.join(os.getcwd(), "avatar_faces.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    faces = data.get("faces", data)
+    if isinstance(faces, dict):
+        items = list(faces.items())
+    elif isinstance(faces, list):
+        items = [
+            (item.get("name"), item)
+            for item in faces
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        ]
+    else:
+        return {}
+    aliases: dict[str, dict[str, Any]] = {}
+    for name, spec in items:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if isinstance(spec, bool):
+            continue
+        if isinstance(spec, int):
+            slot, desc = spec, ""
+        elif isinstance(spec, dict) and isinstance(spec.get("slot"), int) and not isinstance(spec.get("slot"), bool):
+            slot = int(spec["slot"])
+            desc = spec.get("desc", "")
+        else:
+            continue
+        if slot < AVATAR_MIN_EXTRA_SLOT or slot > AVATAR_MAX_SLOT:
+            continue
+        aliases[name.strip()] = {"slot": slot, "desc": str(desc or "")}
+    return aliases
+
+
+def _resolve_avatar_face_slot(face: str) -> int | None:
+    """Resolve an extra-face name (alias or ``slot:N``) to a slot, or None."""
+    text = face.strip()
+    if text.startswith("slot:"):
+        try:
+            slot = int(text[5:])
+        except ValueError:
+            return None
+        return slot if 0 <= slot <= AVATAR_MAX_SLOT else None
+    aliases = _load_avatar_face_aliases()
+    entry = aliases.get(text)
+    if entry is None:
+        lowered = text.lower()
+        for alias_name, alias in aliases.items():
+            if alias_name.lower() == lowered:
+                entry = alias
+                break
+    return int(entry["slot"]) if entry is not None else None
 STACKCHAN_EVENT_INSTRUCTIONS = (
     "Stack-chan physical events arrive as server-initiated "
     "notifications with method='stackchan/event'. Params include "
@@ -1189,6 +1268,45 @@ async def _dispatch_mcp_tool(
             )
         ]
 
+    # set_avatar: built-in names and "off" go straight to the firmware's named
+    # face tool. Extra aliases (avatar_faces.json) and explicit "slot:N" are
+    # translated to an index and dispatched to self.display.set_avatar_slot,
+    # which exists in the 16-slot firmware. The firmware's named tool still
+    # works unchanged on 6-face firmware.
+    avatar_slot_override: int | None = None
+    if name == "set_avatar":
+        raw_face = arguments.get("face")
+        if not isinstance(raw_face, str) or not raw_face.strip():
+            return [
+                TextContent(
+                    type="text",
+                    text=json.dumps({"error": "face is required (string)"}),
+                )
+            ]
+        face_value = raw_face.strip()
+        if face_value in AVATAR_BUILTIN_FACES or face_value == "off":
+            arguments = {"face": face_value}
+        else:
+            slot = _resolve_avatar_face_slot(face_value)
+            if slot is None:
+                known = ", ".join(AVATAR_BUILTIN_FACES) + ", off"
+                return [
+                    TextContent(
+                        type="text",
+                        text=json.dumps(
+                            {
+                                "error": (
+                                    f"Unknown face '{face_value}'. Built-in: {known}. "
+                                    "Extra slots need an alias in avatar_faces.json "
+                                    "or the form slot:6..slot:15."
+                                )
+                            }
+                        ),
+                    )
+                ]
+            avatar_slot_override = slot
+            arguments = {"face": face_value}
+
     if name == "set_default_device":
         target = arguments.get("device_id", device_id)
         if not isinstance(target, str) or not target:
@@ -1599,6 +1717,9 @@ async def _dispatch_mcp_tool(
         ]
 
     esp32_name, esp32_args = tool_map[name]
+    if name == "set_avatar" and avatar_slot_override is not None:
+        esp32_name = "self.display.set_avatar_slot"
+        esp32_args = {"index": avatar_slot_override}
     # device_id was stripped above; route to the selected (or default) device.
     result, error = await gateway.esp32.call_tool(
         esp32_name, esp32_args, device_id=device_id
@@ -2379,6 +2500,10 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                     "Switch the avatar face shown on the LCD. "
                     "Choose one of the supported faces; this is the robot's "
                     "actual visible expression, not just a label. "
+                    "Built-in faces: idle, happy, thinking, sad, surprised, "
+                    "embarrassed. Extra expression aliases can be configured "
+                    "in avatar_faces.json (slots 6..15) and are accepted here; "
+                    "explicit slot:N (N=0..15) also works. "
                     "Pass 'off' to hide the avatar and disable blink, exposing the "
                     "underlying xiaozhi-esp32 screens (WiFi config UI, OTA, settings); "
                     "any other face brings the avatar back and restores blink."
@@ -2388,18 +2513,10 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                     "properties": {
                         "face": {
                             "type": "string",
-                            "enum": [
-                                "idle",
-                                "happy",
-                                "thinking",
-                                "sad",
-                                "surprised",
-                                "embarrassed",
-                                "off",
-                            ],
                             "description": (
-                                "One of: idle, happy, thinking, sad, surprised, "
-                                "embarrassed, off."
+                                "A built-in face name (idle, happy, thinking, "
+                                "sad, surprised, embarrassed), off, an extra-face "
+                                "alias from avatar_faces.json, or slot:N (N=0..15)."
                             ),
                         },
                     },
@@ -3514,9 +3631,10 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                     "WebSocket, and the device fetches + SHA256-verifies + "
                     "loads it into PSRAM. ``archive_path`` must point to a "
                     "raw RGB565 file on the gateway host: layered mode = "
-                    "14 frames (face 6 + eyes 3 + mouth 5) totalling "
-                    "537,600 bytes; matrix mode = 90 frames (6 × 3 × 5) "
-                    "totalling 3,456,000 bytes. Returns ok / checksum / "
+                    "(faces + eyes 3 + mouth 5) frames with 6..16 faces, "
+                    "i.e. 14 frames (537,600 bytes) up to 24 frames "
+                    "(921,600 bytes); matrix mode = legacy 90 frames "
+                    "(6 × 3 × 5) totalling 3,456,000 bytes. Returns ok / checksum / "
                     "bytes_transferred / error."
                 ),
                 inputSchema={
@@ -3533,8 +3651,8 @@ def create_server(notify_config: NotifyConfig | None = None) -> StackChanServer:
                             "type": "string",
                             "enum": ["layered", "matrix"],
                             "description": (
-                                "'layered' (14 frames, ~525 KB) or "
-                                "'matrix' (90 frames, ~3.3 MB)."
+                                "'layered' (6..16 faces, 14..24 frames, "
+                                "~525..900 KB) or legacy 'matrix' (90 frames, ~3.3 MB)."
                             ),
                         },
                         "timeout": {

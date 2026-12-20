@@ -81,7 +81,7 @@
 
           # Optional per-role avatar switching (see config/avatar_roles.example.json).
           # The gateway polls STACKCHAN_AVATAR_ROLE_STATE for the current role:
-          # - mapped role -> regenerate + load that role's 14-frame pack with the
+          # - mapped role -> regenerate + load that role's 24-frame (16-face) pack with the
           #   current battery and re-enable blink;
           # - null or unmapped role -> keep the current avatar;
           # - takeover on/off does not matter: the avatar follows the role.
@@ -90,3 +90,5 @@
           # STACKCHAN_AVATAR_ROLE_MAP: /root/workspace/tools/stackchan-mcp/avatar_roles.json
           # STACKCHAN_AVATAR_ROLE_STATE: /root/workspace/tools/stackchan-mcp/voice_state.json
           # STACKCHAN_AVATAR_STATE: /root/workspace/tools/stackchan-mcp/avatar_state.json
+          # Optional extra face aliases for slots 6..15 (see config/avatar_faces.example.json):
+          # STACKCHAN_AVATAR_FACES_PATH: /root/workspace/tools/stackchan-mcp/avatar_faces.json

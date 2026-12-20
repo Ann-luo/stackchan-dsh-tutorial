@@ -137,8 +137,8 @@
 
 ### 7.1 角色头像与电量图标
 
-- `STACKCHAN_AVATAR_ROLE_MAP` 指向 `avatar_roles.json`，把 `voice_state.json` 里的 `role` 映射到生成脚本和 14 帧输出包；
-- 网关的 `_battery_avatar_loop` 每 0.5 秒读角色，角色变为映射内的角色时调用对应脚本 `--battery N --out PATH [--charging]` 生成 14 帧包并 `load_avatar_set`，随后 `set_blink(true)`；
+- `STACKCHAN_AVATAR_ROLE_MAP` 指向 `avatar_roles.json`，把 `voice_state.json` 里的 `role` 映射到生成脚本和 24 帧（16 表情）输出包；
+- 网关的 `_battery_avatar_loop` 每 0.5 秒读角色，角色变为映射内的角色时调用对应脚本 `--battery N --out PATH [--charging]` 生成 24 帧包并 `load_avatar_set`，随后 `set_blink(true)`；
 - `role` 为空或不在映射里时保持上一张；接管开关不影响头像切换；
 - `STACKCHAN_AVATAR_STATE`（默认 `avatar_state.json`）记录上次头像角色，网关重启后尽量恢复；
 - 电量图标按“是否接着外接电源”显示充电闪电：`get_device_info.battery.charging=false` 也可能是满电仍插电，需结合 `self.power.get_external_power_auto_off` 的 `discharging` 判断；生成脚本必须支持 `--charging` 并实际画出闪电；

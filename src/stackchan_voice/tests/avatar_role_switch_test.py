@@ -15,7 +15,7 @@ from pathlib import Path
 
 from stackchan_mcp.gateway import Gateway
 
-AVATAR_BYTES = 14 * 160 * 120 * 2
+AVATAR_BYTES = 24 * 160 * 120 * 2
 DUMMY_GENERATOR = """#!/usr/bin/env python3
 import argparse, pathlib
 ap = argparse.ArgumentParser()
@@ -23,7 +23,7 @@ ap.add_argument('--battery', type=int, default=100)
 ap.add_argument('--charging', action='store_true')
 ap.add_argument('--out', required=True)
 a = ap.parse_args()
-pathlib.Path(a.out).write_bytes(bytes([a.battery & 255]) * (14 * 160 * 120 * 2))
+pathlib.Path(a.out).write_bytes(bytes([a.battery & 255]) * (24 * 160 * 120 * 2))
 """
 
 

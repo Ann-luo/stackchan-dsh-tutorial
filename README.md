@@ -39,7 +39,7 @@
 - 长回复播放完会多留一点时间，避免下一次开始听时切掉回复尾部；
 - 监听中按屏幕会中断监听并释放麦克风；
 - 摸头会触发当前角色的语音回应；角色也可调用 `speak` 主动开口；
-- 可选：每个角色一套 14 帧上半身头像包；切换角色对话时头像自动跟着换，右上角显示电量/充电闪电，换完自动恢复眨眼；
+- 可选：每个角色一套 24 帧（16 表情）上半身头像包；切换角色对话时头像自动跟着换，右上角显示电量/充电闪电，换完自动恢复眨眼；详见 [docs/16-EXPRESSIONS.md](docs/16-EXPRESSIONS.md)；
 - 角色调用机器人工具受白名单保护，`say`/`listen`、网关配置、GPIO/I2C、刷机等不开放。
 
 ## 2. 你需要准备什么
@@ -231,15 +231,15 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 
 ### 5.7 多角色头像自动切换（可选）
 
-适合给不同角色各做一套 14 帧、160×120 RGB565 的分层头像包（6 表情 + 3 眼睛 + 5 嘴型），切到某个角色就自动换头像，同时继续刷新电量、重新开启眨眼。
+适合给不同角色各做一套 24 帧、160×120 RGB565 的分层头像包（16 表情 + 3 眼睛 + 5 嘴型），切到某个角色就自动换头像，同时继续刷新电量、重新开启眨眼。旧的 6 表情 14 帧包仍兼容。完整扩展方法见 **[docs/16-EXPRESSIONS.md](docs/16-EXPRESSIONS.md)**。
 
-- **素材**：每个角色准备 12 张 4:3 上半身图（黑底、白色描边、同一姿势，只改表情）：
-  `base.png`（平静，同时用作睁眼/闭嘴）、`happy.png`、`thinking.png`、`sad.png`、`surprised.png`、`shy.png`、`eyes_half.png`、`eyes_closed.png`、`mouth_half.png`、`mouth_open.png`、`mouth_e.png`、`mouth_u.png`。
-- **生成脚本**：复制 `src/stackchan_voice/make_role_avatar.py`，每个角色一份，改文件里的 `SRC` 和 `DEFAULT_OUT`；脚本把 12 张源图缩放成 160×120，按 14 帧顺序排好，并在右上角画电量/充电图标。CLI 必须接受 `--battery N --out PATH [--charging]`。
+- **素材**：每个角色准备 4:3 上半身图（黑底、白色描边、同一姿势，只改表情）：12 张基础图
+  `base.png`（平静，同时用作睁眼/闭嘴）、`happy.png`、`thinking.png`、`sad.png`、`surprised.png`、`shy.png`、`eyes_half.png`、`eyes_closed.png`、`mouth_half.png`、`mouth_open.png`、`mouth_e.png`、`mouth_u.png`，再加可选的 10 张新表情 `extra1.png`..`extra10.png`（缺省用 `base.png` 占位）。
+- **生成脚本**：复制 `src/stackchan_voice/make_role_avatar.py`，每个角色一份，改文件里的 `SRC` 和 `DEFAULT_OUT`；脚本把源图缩放成 160×120，按 24 帧顺序排好（16 表情 + 3 眼 + 5 嘴），并在右上角画电量/充电图标。CLI 必须接受 `--battery N --out PATH [--charging]`。
 - **角色映射**：复制 `config/avatar_roles.example.json` 为 `tools/stackchan-mcp/avatar_roles.json`，把角色名（要与 `voice_state.json` 里的 `role` 一致）映射到对应角色的生成脚本和输出包路径。
 - **DSH 配置**：在 `cordis.patch.yml` 的 env 里加 `STACKCHAN_AVATAR_ROLE_MAP`、`STACKCHAN_AVATAR_ROLE_STATE`（= `voice_state.json`）、`STACKCHAN_AVATAR_STATE`（= `avatar_state.json`），并保留原有的 `STACKCHAN_AVATAR_SET_PATH` / `STACKCHAN_AVATAR_SET_MODE` / `STACKCHAN_AVATAR_BATTERY_REFRESH_S` / `STACKCHAN_AVATAR_BATTERY_SCRIPT` 作为默认回退。
 - **行为**：
-  - 每 0.5 秒检查 `voice_state.json` 的 `role`，只在 role 变为映射里的角色时生成并加载对应 14 帧包；
+  - 每 0.5 秒检查 `voice_state.json` 的 `role`，只在 role 变为映射里的角色时生成并加载对应 24 帧包；
   - 普通对话/role 为空，或者 role 不在映射里：保持上一张头像；
   - 机器人接管开着或关着都跟角色换（头像只是显示，不影响工具权限）；
   - 每 30 秒或角色、电量、外接电源状态变化时，按当前角色重新生成并加载，然后重新开启眨眼；

@@ -57,18 +57,44 @@ AVATAR_SET_MODE_ENV = "STACKCHAN_AVATAR_SET_MODE"
 AVATAR_SET_TIMEOUT_ENV = "STACKCHAN_AVATAR_SET_TIMEOUT"
 AVATAR_ROLE_MAP_ENV = "STACKCHAN_AVATAR_ROLE_MAP"
 _AVATAR_FRAME_BYTES = 160 * 120 * 2
-_AVATAR_LAYERED_BYTES = 14 * _AVATAR_FRAME_BYTES
+# Dynamic layered sets carry 6..16 face frames + 3 eye frames + 5 mouth
+# frames. Firmware infers the face count from the payload size, so any whole
+# frame count in this range is valid; 14 frames (6 faces) is the legacy shape
+# and 24 frames (16 faces) is the expanded shape.
+_AVATAR_MIN_FACES = 6
+_AVATAR_MAX_FACES = 16
+_AVATAR_EYE_MOUTH_FRAMES = 3 + 5
+_AVATAR_LAYERED_BYTES = (_AVATAR_MIN_FACES + _AVATAR_EYE_MOUTH_FRAMES) * _AVATAR_FRAME_BYTES
+_AVATAR_MAX_LAYERED_BYTES = (_AVATAR_MAX_FACES + _AVATAR_EYE_MOUTH_FRAMES) * _AVATAR_FRAME_BYTES
 _AVATAR_MATRIX_BYTES = 90 * _AVATAR_FRAME_BYTES
+
+
+def layered_face_count(payload_bytes: int) -> int | None:
+    """Return the face count encoded by a layered payload size, or None.
+
+    Layered payloads are ``(faces + 3 eyes + 5 mouths) * 38400`` bytes with
+    ``faces`` in [6, 16]. The firmware uses the same rule, so both sides stay
+    in sync for legacy 6-face packs and expanded sets alike.
+    """
+    if payload_bytes <= 0 or payload_bytes % _AVATAR_FRAME_BYTES != 0:
+        return None
+    frames = payload_bytes // _AVATAR_FRAME_BYTES
+    faces = frames - _AVATAR_EYE_MOUTH_FRAMES
+    if faces < _AVATAR_MIN_FACES or faces > _AVATAR_MAX_FACES:
+        return None
+    return faces
+
 
 
 def resolve_configured_avatar_set() -> dict[str, Any] | None:
     """Read the optional connect-time avatar-set autoload from the environment.
 
     ``STACKCHAN_AVATAR_SET_PATH`` is required. Mode comes from
-    ``STACKCHAN_AVATAR_SET_MODE`` when set, otherwise from an exact file
-    size match (layered = 537,600 bytes, matrix = 3,456,000). Unknown
-    sizes fail closed. Timeout defaults to 180 s for matrix and 60 s for
-    layered; ``STACKCHAN_AVATAR_SET_TIMEOUT`` overrides that.
+    ``STACKCHAN_AVATAR_SET_MODE`` when set, otherwise from a file size
+    match: layered = 6..16 faces (14..24 frames, 537,600..921,600 bytes),
+    matrix = legacy 90 frames (3,456,000 bytes). Unknown sizes fail closed.
+    Timeout defaults to 180 s for matrix and 60 s for layered;
+    ``STACKCHAN_AVATAR_SET_TIMEOUT`` overrides that.
     """
     raw_path = os.getenv(AVATAR_SET_PATH_ENV, "").strip()
     if not raw_path:
@@ -89,18 +115,19 @@ def resolve_configured_avatar_set() -> dict[str, Any] | None:
         return None
     else:
         size = os.path.getsize(path)
-        if size == _AVATAR_LAYERED_BYTES:
+        if layered_face_count(size) is not None:
             mode = "layered"
         elif size == _AVATAR_MATRIX_BYTES:
             mode = "matrix"
         else:
             logger.warning(
-                "%s=%r size=%d is neither layered (%d) nor matrix (%d) "
+                "%s=%r size=%d is neither layered (%d..%d bytes) nor matrix (%d) "
                 "and %s is unset — skipping avatar-set autoload",
                 AVATAR_SET_PATH_ENV,
                 path,
                 size,
                 _AVATAR_LAYERED_BYTES,
+                _AVATAR_MAX_LAYERED_BYTES,
                 _AVATAR_MATRIX_BYTES,
                 AVATAR_SET_MODE_ENV,
             )
@@ -496,17 +523,29 @@ class Gateway:
             payload = f.read()
 
         kimg_bytes = 160 * 120 * 2  # 38_400 — matches AvatarSet::kImageBytes
-        expected = {
-            "layered": 14 * kimg_bytes,   # 537_600
-            "matrix":  90 * kimg_bytes,   # 3_456_000
-        }.get(mode)
-        if expected is None:
+        if mode == "layered":
+            faces = layered_face_count(len(payload))
+            if faces is None:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"size_mismatch: got={len(payload)} for mode=layered "
+                        f"(expected 6..16 faces, e.g. "
+                        f"{(6 + _AVATAR_EYE_MOUTH_FRAMES) * kimg_bytes} or "
+                        f"{(16 + _AVATAR_EYE_MOUTH_FRAMES) * kimg_bytes} bytes)"
+                    ),
+                }
+        elif mode == "matrix":
+            if len(payload) != _AVATAR_MATRIX_BYTES:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"size_mismatch: got={len(payload)} expected={_AVATAR_MATRIX_BYTES} "
+                        f"(mode=matrix; legacy 90 frames)"
+                    ),
+                }
+        else:
             return {"ok": False, "error": f"unknown_mode: {mode}"}
-        if len(payload) != expected:
-            return {
-                "ok": False,
-                "error": f"size_mismatch: got={len(payload)} expected={expected} (mode={mode})",
-            }
 
         try:
             short_id, token, sha256 = await stage_avatar_set(
@@ -867,21 +906,23 @@ class Gateway:
                 if not isinstance(level, (int, float)):
                     continue
                 level = int(level)
+
+                # The charger IC reports charging=false when the battery is
+                # full, even while external power is still connected. The
+                # lightning indicator should follow "plugged in", not just
+                # "currently taking charge", so ask the power manager whether
+                # the battery is discharging and fall back to charging when
+                # that firmware capability is unavailable.
                 powered = charging
-                if not charging:
-                    power_result, power_error = await self.esp32.call_tool(
-                        "self.power.get_external_power_auto_off",
-                        {},
-                        device_id=device_id,
-                    )
-                    power_info = (
-                        None
-                        if power_error
-                        else _tool_text_json(power_result)
-                    )
-                    if (
-                        isinstance(power_info, dict)
-                        and isinstance(power_info.get("discharging"), bool)
+                power_result, power_error = await self.esp32.call_tool(
+                    "self.power.get_external_power_auto_off",
+                    {},
+                    device_id=device_id,
+                )
+                if not power_error:
+                    power_info = _tool_text_json(power_result)
+                    if isinstance(power_info, dict) and isinstance(
+                        power_info.get("discharging"), bool
                     ):
                         powered = (not power_info["discharging"]) or charging
 

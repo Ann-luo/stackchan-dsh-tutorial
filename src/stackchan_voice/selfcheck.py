@@ -190,7 +190,7 @@ def main() -> int:
                     out_ok = (
                         isinstance(output, str)
                         and Path(output).is_file()
-                        and Path(output).stat().st_size == 14 * 160 * 120 * 2
+                        and Path(output).stat().st_size == 24 * 160 * 120 * 2
                     )
                     if not (script_ok and out_ok):
                         ok = False

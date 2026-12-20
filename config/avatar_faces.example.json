@@ -1,0 +1,14 @@
+{
+  "faces": {
+    "speechless": {"slot": 6, "desc": "无语"},
+    "smirk": {"slot": 7, "desc": "冷笑/坏笑"},
+    "doting": {"slot": 8, "desc": "宠溺"},
+    "angry": {"slot": 9, "desc": "生气"},
+    "wronged": {"slot": 10, "desc": "委屈"},
+    "sleepy": {"slot": 11, "desc": "困倦"},
+    "smug": {"slot": 12, "desc": "得意"},
+    "suspicious": {"slot": 13, "desc": "怀疑"},
+    "dangerous": {"slot": 14, "desc": "危险"},
+    "serious": {"slot": 15, "desc": "严肃"}
+  }
+}

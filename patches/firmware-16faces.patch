@@ -1,0 +1,346 @@
+diff --git a/firmware/main/boards/stackchan/avatar_set.cc b/firmware/main/boards/stackchan/avatar_set.cc
+index cc95730..b507c62 100644
+--- a/firmware/main/boards/stackchan/avatar_set.cc
++++ b/firmware/main/boards/stackchan/avatar_set.cc
+@@ -17,7 +17,7 @@ const lv_image_dsc_t* AvatarSet::GetFace(int face_index) const {
+     if (!loaded_ || mode_ != Mode::kLayered) {
+         return nullptr;
+     }
+-    if (face_index < 0 || face_index >= kNumFaces) {
++    if (face_index < 0 || face_index >= face_count_) {
+         return nullptr;
+     }
+     return &face_table_[face_index];
+@@ -47,7 +47,7 @@ const lv_image_dsc_t* AvatarSet::GetMatrix(int face_index, int eyes_index, int m
+     if (!loaded_ || mode_ != Mode::kMatrix) {
+         return nullptr;
+     }
+-    if (face_index < 0 || face_index >= kNumFaces ||
++    if (face_index < 0 || face_index >= kMatrixFaces ||
+         eyes_index < 0 || eyes_index >= kNumEyes ||
+         mouth_index < 0 || mouth_index >= kNumMouths) {
+         return nullptr;
+@@ -64,8 +64,23 @@ bool AvatarSet::AdoptOwnedBuffer(Mode mode, uint8_t* owned_buffer, size_t image_
+         return false;
+     }
+ 
+-    const size_t expected =
+-        (mode == Mode::kLayered) ? kLayeredPayloadBytes : kMatrixPayloadBytes;
++    const size_t expected = (mode == Mode::kLayered)
++                                ? static_cast<size_t>(LayeredFaceCountForSize(image_data_size) +
++                                                      kNumEyes + kNumMouths) * kImageBytes
++                                : kMatrixPayloadBytes;
++    const int layered_faces =
++        (mode == Mode::kLayered) ? LayeredFaceCountForSize(image_data_size) : 0;
++    if (mode == Mode::kLayered && layered_faces == 0) {
++        ESP_LOGW(TAG,
++                 "AdoptOwnedBuffer: invalid layered size %u (expected a whole number of "
++                 "frames with %d..%d faces, e.g. %u (6 faces) or %u (16 faces))",
++                 static_cast<unsigned int>(image_data_size),
++                 kMinFaces, kMaxFaces,
++                 static_cast<unsigned int>(kLegacyLayeredPayloadBytes),
++                 static_cast<unsigned int>(kLayeredPayloadBytes));
++        // Ownership stays with caller — caller frees on false return.
++        return false;
++    }
+     if (image_data_size != expected) {
+         ESP_LOGW(TAG,
+                  "AdoptOwnedBuffer: size mismatch (got %u, expected %u for mode=%d)",
+@@ -85,10 +100,11 @@ bool AvatarSet::AdoptOwnedBuffer(Mode mode, uint8_t* owned_buffer, size_t image_
+     image_buffer_ = owned_buffer;
+     image_buffer_size_ = image_data_size;
+     mode_ = mode;
++    face_count_ = layered_faces;
+ 
+     if (mode == Mode::kLayered) {
+         size_t offset = 0;
+-        for (int i = 0; i < kNumFaces; ++i) {
++        for (int i = 0; i < face_count_; ++i) {
+             InitImageHeader(&face_table_[i]);
+             face_table_[i].data = image_buffer_ + offset;
+             offset += kImageBytes;
+@@ -111,8 +127,9 @@ bool AvatarSet::AdoptOwnedBuffer(Mode mode, uint8_t* owned_buffer, size_t image_
+     }
+ 
+     loaded_ = true;
+-    ESP_LOGI(TAG, "Avatar set adopted: mode=%d, bytes=%u",
++    ESP_LOGI(TAG, "Avatar set adopted: mode=%d, faces=%d, bytes=%u",
+              static_cast<int>(mode),
++             face_count_,
+              static_cast<unsigned int>(image_data_size));
+     return true;
+ }
+@@ -131,6 +148,7 @@ void AvatarSet::Unload() {
+     std::memset(matrix_table_, 0, sizeof(matrix_table_));
+ 
+     loaded_ = false;
++    face_count_ = 0;
+ }
+ 
+ void AvatarSet::InitImageHeader(lv_image_dsc_t* dsc) {
+diff --git a/firmware/main/boards/stackchan/avatar_set.h b/firmware/main/boards/stackchan/avatar_set.h
+index 9d2e53f..b23aced 100644
+--- a/firmware/main/boards/stackchan/avatar_set.h
++++ b/firmware/main/boards/stackchan/avatar_set.h
+@@ -24,14 +24,22 @@
+ class AvatarSet {
+ public:
+     enum class Mode : uint8_t {
+-        kLayered = 0,  // 14 symbols (face 6 + eyes 3 + mouth 5)
+-        kMatrix  = 1,  // 90 symbols (face 6 × eyes 3 × mouth 5)
++        kLayered = 0,  // (faces + eyes 3 + mouth 5), faces in [6..16]
++        kMatrix  = 1,  // legacy 90 symbols (face 6 × eyes 3 × mouth 5)
+     };
+ 
+-    static constexpr int kNumFaces  = 6;  // idle / happy / thinking / sad / surprised / embarrassed
++    // Slots 0..5 are the built-in faces (idle / happy / thinking / sad /
++    // surprised / embarrassed). Slots 6..15 are extra expression slots carried
++    // by a dynamic layered avatar set; the number of faces in a layered set
++    // is inferred from its payload size (in [kMinFaces, kMaxFaces]).
++    static constexpr int kMinFaces  = 6;
++    static constexpr int kMaxFaces  = 16;
+     static constexpr int kNumEyes   = 3;  // open / half / closed
+     static constexpr int kNumMouths = 5;  // closed / half / open / e / u
+-    static constexpr int kMatrixSize = kNumFaces * kNumEyes * kNumMouths;  // 90
++    // Legacy matrix packs only cover the 6 built-in faces (90 frames), which
++    // keeps them within the 8MB PSRAM budget. Dynamic sets use layered mode.
++    static constexpr int kMatrixFaces = 6;
++    static constexpr int kMatrixSize = kMatrixFaces * kNumEyes * kNumMouths;  // 90
+ 
+     // Fixed geometry — matches firmware/scripts/avatar_convert/convert_avatars.py
+     // (TARGET_W / TARGET_H) and the LVGL scale already applied in stackchan.cc.
+@@ -41,11 +49,36 @@ public:
+         static_cast<size_t>(kImageWidth) * static_cast<size_t>(kImageHeight) * 2;  // RGB565 LE
+ 
+     // Expected raw payload sizes (for early size checks at the loader boundary).
++    // kLayeredPayloadBytes is the full 16-face / 24-frame set; older 6-face
++    // 14-frame sets (kLegacyLayeredPayloadBytes) and any face count in between
++    // are still accepted by LayeredFaceCountForSize().
+     static constexpr size_t kLayeredPayloadBytes =
+-        static_cast<size_t>(kNumFaces + kNumEyes + kNumMouths) * kImageBytes;   // 14 * 38400
++        static_cast<size_t>(kMaxFaces + kNumEyes + kNumMouths) * kImageBytes;   // 24 * 38400
++    static constexpr size_t kLegacyLayeredPayloadBytes =
++        static_cast<size_t>(kMinFaces + kNumEyes + kNumMouths) * kImageBytes;   // 14 * 38400
+     static constexpr size_t kMatrixPayloadBytes =
+         static_cast<size_t>(kMatrixSize) * kImageBytes;                          // 90 * 38400
+ 
++    // Return the number of faces encoded by a layered payload size, or 0 if
++    // the size is invalid (not a whole number of frames, or faces outside
++    // [kMinFaces, kMaxFaces]).
++    static int LayeredFaceCountForSize(size_t payload_bytes) {
++        if (payload_bytes == 0 || payload_bytes % kImageBytes != 0) {
++            return 0;
++        }
++        const size_t frames = payload_bytes / kImageBytes;
++        const size_t axes = static_cast<size_t>(kNumEyes + kNumMouths);
++        if (frames <= axes) {
++            return 0;
++        }
++        const size_t faces = frames - axes;
++        if (faces < static_cast<size_t>(kMinFaces) ||
++            faces > static_cast<size_t>(kMaxFaces)) {
++            return 0;
++        }
++        return static_cast<int>(faces);
++    }
++
+     AvatarSet();
+     ~AvatarSet();
+ 
+@@ -54,6 +87,7 @@ public:
+ 
+     Mode mode() const { return mode_; }
+     bool is_loaded() const { return loaded_; }
++    int face_count() const { return face_count_; }
+ 
+     // ---- Layered mode lookups ----
+     // 0-indexed. Returns nullptr if not loaded, mode != kLayered, or index out of range.
+@@ -67,11 +101,11 @@ public:
+ 
+     // Adopt an externally-allocated PSRAM buffer as the new avatar set.
+     //
+-    // Layered layout:
+-    //   [0 ..)                                      face   × 6
+-    //   [kNumFaces * kImageBytes ..)                eyes   × 3
+-    //   [(kNumFaces + kNumEyes) * kImageBytes ..)   mouth  × 5
+-    //   total = kLayeredPayloadBytes
++    // Layered layout (faces = payload_bytes / kImageBytes - 8, in [6..16]):
++    //   [0 ..)                                      face   × faces
++    //   [faces * kImageBytes ..)                    eyes   × 3
++    //   [(faces + kNumEyes) * kImageBytes ..)       mouth  × 5
++    //   total = (faces + kNumEyes + kNumMouths) * kImageBytes
+     //
+     // Matrix layout (linear, idx = face * 15 + eyes * 5 + mouth):
+     //   [idx * kImageBytes .. (idx+1) * kImageBytes)
+@@ -100,6 +134,7 @@ public:
+ private:
+     Mode mode_ = Mode::kLayered;
+     bool loaded_ = false;
++    int face_count_ = 0;
+ 
+     // PSRAM buffer holding all image data for the current set.
+     // lv_image_dsc_t::data of each table entry points into this buffer.
+@@ -107,7 +142,7 @@ private:
+     size_t   image_buffer_size_ = 0;
+ 
+     // lv_image_dsc_t entries populated by Load() to point into image_buffer_.
+-    lv_image_dsc_t face_table_[kNumFaces]{};
++    lv_image_dsc_t face_table_[kMaxFaces]{};
+     lv_image_dsc_t eyes_table_[kNumEyes]{};
+     lv_image_dsc_t mouth_table_[kNumMouths]{};
+     lv_image_dsc_t matrix_table_[kMatrixSize]{};
+diff --git a/firmware/main/boards/stackchan/stackchan.cc b/firmware/main/boards/stackchan/stackchan.cc
+index 8e7930a..f2fde78 100644
+--- a/firmware/main/boards/stackchan/stackchan.cc
++++ b/firmware/main/boards/stackchan/stackchan.cc
+@@ -11,6 +11,8 @@
+ #include "touch_gesture.h"
+ #include "power_save_gate.h"
+ #include "led_strip.h"
++#include <cstdlib>
++#include <cstring>
+ // Issue #79: servo driver is selectable at build time via Kconfig.
+ //   - CONFIG_STACKCHAN_SERVO_SCSCL  (default): GPL-3.0 SCServo_lib
+ //   - CONFIG_STACKCHAN_SERVO_FEETECH: MIT clean-room driver vendored at
+@@ -847,7 +849,7 @@ private:
+         EYES = 1,
+         MOUTH = 2,
+     };
+-    int current_face_index_ = 0;   // 0..5  (idle / happy / thinking / sad / surprised / embarrassed)
++    int current_face_index_ = 0;   // 0..15 (0..5 built-in faces, 6..15 dynamic layered slots)
+     int current_eyes_index_ = 0;   // 0..2  (open / half / closed) — 0 is the resting state
+     int current_mouth_index_ = 0;  // 0..4  (closed / half / open / e / u) — 0 is the resting state
+     ActiveLayer active_layer_ = ActiveLayer::FACE;
+@@ -5118,6 +5120,18 @@ private:
+         if (strcmp(face, "sad") == 0)         return 3;
+         if (strcmp(face, "surprised") == 0)   return 4;
+         if (strcmp(face, "embarrassed") == 0) return 5;
++        // Extra dynamic slots use the internal "slot:N" spelling (N in
++        // [0, kMaxFaces)); the gateway maps friendly alias names to slots and
++        // calls self.display.set_avatar_slot.
++        if (strncmp(face, "slot:", 5) == 0) {
++            char* end = nullptr;
++            const long idx = std::strtol(face + 5, &end, 10);
++            if (end != face + 5 && end != nullptr && *end == '\0' &&
++                idx >= 0 && idx < AvatarSet::kMaxFaces) {
++                return static_cast<int>(idx);
++            }
++            return -1;
++        }
+         return -1;
+     }
+ 
+@@ -5372,9 +5386,19 @@ private:
+     bool SetAvatarExpressionLocked(const char* face) {
+         const int idx = FaceNameToIndex(face);
+         if (idx < 0) return false;
++        // A syntactically valid slot may not exist in the currently loaded
++        // set (e.g. slot 12 with a legacy 6-face set or matrix mode). Do not
++        // leave the live index/layer pointing at an unrenderable face when
++        // that happens: later blink/timer restores use these fields.
++        const int previous_face_index = current_face_index_;
++        const ActiveLayer previous_layer = active_layer_;
+         current_face_index_ = idx;
+         active_layer_ = ActiveLayer::FACE;
+-        if (!RenderAvatarLocked()) return false;
++        if (!RenderAvatarLocked()) {
++            current_face_index_ = previous_face_index;
++            active_layer_ = previous_layer;
++            return false;
++        }
+         current_avatar_face_ = face;
+         return true;
+     }
+@@ -5400,12 +5424,13 @@ private:
+         bool ok;
+         {
+             DisplayLockGuard lock(display_);
+-            if (avatar_img_ != nullptr) {
+-                // Restore visibility if a previous SetAvatarOff() hid the
+-                // layer. Cheap no-op when the flag is already clear.
++            ok = SetAvatarExpressionLocked(face);
++            if (ok && avatar_img_ != nullptr) {
++                // Restore visibility only after the requested face actually
++                // rendered. A rejected slot must not reveal a stale image or
++                // silently cancel the "off" state.
+                 lv_obj_clear_flag(avatar_img_, LV_OBJ_FLAG_HIDDEN);
+             }
+-            ok = SetAvatarExpressionLocked(face);
+         }
+         if (!ok) {
+             ESP_LOGW(TAG, "SetAvatarExpression('%s') deferred (face unknown or screen not ready)", face);
+@@ -6854,6 +6879,8 @@ private:
+             "self.display.set_avatar",
+             "Set the avatar face displayed on the LCD. face must be one of: "
+             "idle, happy, thinking, sad, surprised, embarrassed, off. "
++            "Extra expression slots 6..15 can be selected with "
++            "self.display.set_avatar_slot (or face='slot:N'). "
+             "'off' hides the avatar and disables blink so the underlying "
+             "xiaozhi-esp32 screens (WiFi config UI, OTA, settings) are "
+             "visible; calling set_avatar with another face brings the avatar "
+@@ -6892,6 +6919,45 @@ private:
+                 return root;
+             });
+ 
++        // Select an avatar face by 0-based slot index. Slots 0..5 are the
++        // built-in faces; slots 6..15 display the extra faces of the currently
++        // loaded dynamic layered avatar set (requires a set with enough
++        // faces). Kept index-based so friendly expression names/aliases can be
++        // maintained entirely on the gateway side without reflashing.
++        mcp_server.AddTool(
++            "self.display.set_avatar_slot",
++            "Set the avatar face by 0-based expression slot index (0..15). "
++            "Slots 0..5 are the built-in faces (idle, happy, thinking, sad, "
++            "surprised, embarrassed); slots 6..15 show extra faces from the "
++            "currently loaded dynamic layered avatar set. Prefer set_avatar "
++            "for the built-in names. Returns ok and index.",
++            PropertyList({Property("index", kPropertyTypeInteger, 0, 0, 15)}),
++            [this](const PropertyList& properties) -> ReturnValue {
++                const int index = properties["index"].value<int>();
++                cJSON* root = cJSON_CreateObject();
++                cJSON_AddNumberToObject(root, "index", index);
++                if (index < 0 || index >= AvatarSet::kMaxFaces) {
++                    cJSON_AddBoolToObject(root, "ok", false);
++                    cJSON_AddStringToObject(root, "error",
++                        "index out of range (0..15).");
++                    return root;
++                }
++                RequestMouthSequenceCancel();
++                const std::string face = "slot:" + std::to_string(index);
++                const bool applied = SetAvatarExpression(face.c_str());
++                cJSON_AddBoolToObject(root, "ok", applied);
++                if (!applied) {
++                    cJSON_AddStringToObject(root, "error",
++                        index >= AvatarSet::kMinFaces
++                            ? "This slot is not available; load a dynamic layered "
++                              "avatar set with enough faces first, or display not ready."
++                            : "Display not ready yet; retry after a moment.");
++                }
++                ESP_LOGI(TAG, "set_avatar_slot: index=%d applied=%d",
++                         index, static_cast<int>(applied));
++                return root;
++            });
++
+         // Phase 2: lip-sync. Swap the avatar to one of the mouth-only frames.
+         // The shape is held until the next set_avatar / set_mouth / blink, so
+         // callers should drive it from their TTS / audio level loop.
+@@ -8382,8 +8448,17 @@ public:
+         // refresh so the new AvatarSet entry is picked up by the next
+         // RenderAvatarLocked() call (driven by SetAvatarExpressionIfActive
+         // below). Skipped on failure (the old image is still valid).
+-        if (avatar_set_.is_loaded()) {
+-            SetAvatarExpressionIfActive(current_avatar_face_.c_str());
++        if (avatar_set_.is_loaded() && current_avatar_face_ != "off") {
++            if (!SetAvatarExpressionIfActive(current_avatar_face_.c_str())) {
++                // The new set may have fewer faces than the old one (e.g.
++                // switching from a 16-face set while showing slot 12 to a
++                // legacy 6-face set). Fall back to a face every set provides.
++                ESP_LOGW(TAG,
++                         "Current avatar face '%s' is unavailable after set swap; "
++                         "falling back to idle",
++                         current_avatar_face_.c_str());
++                SetAvatarExpressionIfActive("idle");
++            }
+         }
+ 
+         // Replay the latest face / mouth / blink intent the user expressed
