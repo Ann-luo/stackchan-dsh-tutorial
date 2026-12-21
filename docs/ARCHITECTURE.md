@@ -1,5 +1,7 @@
 # 架构与数据流
 
+> 本篇主要讲 StackChan 链路。2.16 语音板的独立链路、插件和端口见 [2.16-VOICE-BOARD.md](2.16-VOICE-BOARD.md)；2.16 遥控 StackChan 的许可/静音/拍照机制见 [2.16-REMOTE-CONTROL.md](2.16-REMOTE-CONTROL.md)。
+
 ## 1. 组件一览
 
 | 组件 | 位置 | 职责 |

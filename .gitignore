@@ -4,6 +4,12 @@ secrets/
 token
 .token
 voice_state.json
+state.json
+config.json
+board_control.json
+remote_control.json
+remote_lease.json
+assets216/
 logs/
 *.log
 *.jsonl

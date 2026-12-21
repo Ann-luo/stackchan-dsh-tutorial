@@ -21,7 +21,17 @@ const POLICY_FILE =
 const LOG_FILE =
   process.env.STACKCHAN_TAKEOVER_LOG ||
   '/root/workspace/tools/stackchan-mcp/logs/takeover.log'
+const CONTROL_FILE =
+  process.env.STACKCHAN_TAKEOVER_CONTROL ||
+  '/root/workspace/tools/stackchan-mcp/takeover_control.json'
+const REMOTE_CONTROL_FILE =
+  process.env.STACKCHAN_REMOTE_CONTROL ||
+  '/root/workspace/tools/stackchan-mcp/remote_control.json'
+const REMOTE_LEASE_FILE =
+  process.env.STACKCHAN_REMOTE_LEASE ||
+  '/root/workspace/tools/stackchan-mcp/remote_lease.json'
 const STACKCHAN_PREFIX = 'mcp__stackchan__'
+const REMOTE_FORBIDDEN_TOOLS = new Set(['speak', 'hands_free', 'say', 'listen'])
 let PLUGIN_VERSION = 'unknown'
 try {
   const pkg = JSON.parse(
@@ -58,11 +68,28 @@ const DEFAULT_POLICY = {
     'get_touch_state',
     'get_off_timeout',
   ],
+  remoteAllowedTools: [
+    'load_tools',
+    'move_head',
+    'get_head_angles',
+    'set_avatar',
+    'take_photo',
+    'set_blink',
+    'set_led',
+    'set_leds',
+    'set_all_leds',
+    'clear_leds',
+    'get_status',
+    'get_device_info',
+    'get_touch_state',
+  ],
 }
 
 let engineCtx = null
 let resolvingSessionId = null
 let logModeChecked = false
+let controlTimer = null
+let lastControlId = null
 
 const runtime = {
   enabled: true,
@@ -114,7 +141,10 @@ function loadPolicy() {
   const allowedTools = Array.isArray(raw.allowedTools)
     ? raw.allowedTools.filter((tool) => typeof tool === 'string' && tool.length > 0)
     : []
-  return { workspaces, allowedTools }
+  const remoteAllowedTools = Array.isArray(raw.remoteAllowedTools)
+    ? raw.remoteAllowedTools.filter((tool) => typeof tool === 'string' && tool.length > 0)
+    : DEFAULT_POLICY.remoteAllowedTools
+  return { workspaces, allowedTools, remoteAllowedTools }
 }
 
 function readStoredState() {
@@ -126,6 +156,178 @@ function readStoredState() {
       typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null,
     workspace: typeof raw.workspace === 'string' ? raw.workspace : null,
     role: typeof raw.role === 'string' ? raw.role : null,
+  }
+}
+
+function atomicWriteJson(path, payload) {
+  const dir = dirname(path)
+  if (dir) mkdirSync(dir, { recursive: true })
+  const temp = path + '.tmp-' + process.pid + '-' + Date.now()
+  writeFileSync(temp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+  try {
+    chmodSync(temp, 0o600)
+  } catch {}
+  renameSync(temp, path)
+}
+
+function newRemoteModeId() {
+  return `remote-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function readRemoteControlState() {
+  const raw = readJson(REMOTE_CONTROL_FILE)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { enabled: false, modeId: null, photoAllowed: false, updatedAt: 0 }
+  }
+  return {
+    enabled: raw.enabled === true,
+    modeId:
+      typeof raw.modeId === 'string' && raw.modeId.trim() ? raw.modeId.trim() : null,
+    photoAllowed: raw.photoAllowed === true,
+    updatedAt: Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt) : 0,
+  }
+}
+
+function readRemoteLeaseState() {
+  const raw = readJson(REMOTE_LEASE_FILE)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      enabled: false,
+      modeId: null,
+      sessionId: null,
+      role: null,
+      photoAllowed: false,
+      turnId: null,
+      issuedAt: 0,
+      expiresAt: 0,
+    }
+  }
+  return {
+    enabled: raw.enabled === true,
+    modeId:
+      typeof raw.modeId === 'string' && raw.modeId.trim() ? raw.modeId.trim() : null,
+    sessionId:
+      typeof raw.sessionId === 'string' && raw.sessionId.trim()
+        ? raw.sessionId.trim()
+        : null,
+    role: typeof raw.role === 'string' && raw.role ? raw.role : null,
+    photoAllowed: raw.photoAllowed === true,
+    turnId: typeof raw.turnId === 'string' && raw.turnId ? raw.turnId : null,
+    issuedAt: Number.isFinite(raw.issuedAt) ? Number(raw.issuedAt) : 0,
+    expiresAt: Number.isFinite(raw.expiresAt) ? Number(raw.expiresAt) : 0,
+  }
+}
+
+function clearRemoteLease(reason = 'mode-change') {
+  try {
+    atomicWriteJson(REMOTE_LEASE_FILE, {
+      enabled: false,
+      clearedAt: Date.now(),
+      reason: String(reason),
+    })
+  } catch (error) {
+    log({
+      event: 'remote-lease-clear-failed',
+      reason: String(reason),
+      error: String(error?.message ?? error),
+    })
+  }
+}
+
+function writeRemoteControlState(enabled) {
+  const payload = {
+    enabled: enabled === true,
+    modeId: enabled === true ? newRemoteModeId() : null,
+    photoAllowed: false,
+    updatedAt: Date.now(),
+    updatedBy: 'local-stackchan-takeover',
+  }
+  atomicWriteJson(REMOTE_CONTROL_FILE, payload)
+  clearRemoteLease(payload.enabled ? 'mode-enabled' : 'mode-disabled')
+  return payload
+}
+
+// Read-only snapshot for the unified device panel and tests. A lease is only
+// valid for the mode that issued it and only while its expiry is in the future.
+export function readRemoteUiState(now = Date.now()) {
+  const mode = readRemoteControlState()
+  const lease = readRemoteLeaseState()
+  const leaseActive =
+    mode.enabled === true &&
+    lease.enabled === true &&
+    !!mode.modeId &&
+    lease.modeId === mode.modeId &&
+    !!lease.sessionId &&
+    lease.expiresAt > now
+  return {
+    enabled: mode.enabled === true,
+    modeId: mode.modeId,
+    photoAllowed: mode.photoAllowed === true,
+    updatedAt: mode.updatedAt,
+    leaseActive,
+    leaseSessionId: leaseActive ? lease.sessionId : null,
+    leaseRole: leaseActive ? lease.role : null,
+    leaseExpiresAt: leaseActive ? lease.expiresAt : null,
+  }
+}
+
+// The unified device panel calls this. The takeover plugin remains the single
+// owner of remote_control.json; turning either way invalidates old leases.
+export function toggleRemoteFromUi(scope, source = 'panel') {
+  const next = !readRemoteControlState().enabled
+  try {
+    const payload = writeRemoteControlState(next)
+    log({
+      event: 'remote-toggle',
+      source,
+      enabled: payload.enabled,
+      modeId: payload.modeId,
+      sessionId: scopeSessionId(scope),
+    })
+    return { enabled: payload.enabled, modeId: payload.modeId }
+  } catch (error) {
+    log({
+      event: 'remote-toggle-failed',
+      source,
+      enabled: next,
+      error: String(error?.message ?? error),
+    })
+    throw error
+  }
+}
+
+// Photo capture is a separate opt-in inside remote mode. Toggling it does not
+// disturb the current turn lease, so it takes effect on the next guarded call.
+export function toggleRemotePhotoFromUi(scope, source = 'panel') {
+  const current = readRemoteControlState()
+  if (!current.enabled || !current.modeId) {
+    throw new Error('2.16 remote mode is off')
+  }
+  const payload = {
+    enabled: true,
+    modeId: current.modeId,
+    photoAllowed: current.photoAllowed !== true,
+    updatedAt: Date.now(),
+    updatedBy: 'local-stackchan-takeover',
+  }
+  atomicWriteJson(REMOTE_CONTROL_FILE, payload)
+  log({
+    event: 'remote-photo-toggle',
+    source,
+    enabled: payload.photoAllowed,
+    modeId: payload.modeId,
+    sessionId: scopeSessionId(scope),
+  })
+  return { enabled: true, photoAllowed: payload.photoAllowed }
+}
+
+// The persisted state is shared with the unified device panel in
+// local-voice-board. Refresh the in-memory enabled flag before we write the
+// rest of the route so a toggle made from that panel is never overwritten.
+function refreshEnabledFromStored() {
+  const stored = readStoredState()
+  if (stored && typeof stored.enabled === 'boolean') {
+    runtime.enabled = stored.enabled
   }
 }
 
@@ -146,6 +348,7 @@ function roleForCwd(cwd) {
 }
 
 function syncWorkspace(sessionId, cwd) {
+  refreshEnabledFromStored()
   if (!sessionId || runtime.sessionId !== sessionId) return
   if (typeof cwd !== 'string' || !cwd.startsWith('/')) return
   const role = roleForCwd(cwd)
@@ -179,6 +382,7 @@ function persistState() {
 }
 
 function formatStatus(zh) {
+  refreshEnabledFromStored()
   if (!runtime.enabled) return zh ? '机器人接管：关' : 'Takeover: off'
   if (!runtime.sessionId) return zh ? '机器人接管：开（无会话）' : 'Takeover: on (no chat)'
   if (runtime.role) {
@@ -207,12 +411,68 @@ function clearUnboundSession() {
   ) {
     return
   }
+  refreshEnabledFromStored()
   runtime.sessionId = null
   runtime.workspace = null
   runtime.role = null
   persistState()
   broadcast()
   log({ event: 'session-cleared', reason: 'no-session-scope' })
+}
+
+function applyControlRequest(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return
+  const requestId = typeof entry.requestId === 'string' ? entry.requestId : ''
+  if (!requestId || requestId === lastControlId) return
+  lastControlId = requestId
+  if (entry.action === 'setEnabled' && typeof entry.enabled === 'boolean') {
+    runtime.enabled = entry.enabled
+    persistState()
+    broadcast()
+    log({
+      event: 'control-set-enabled',
+      enabled: runtime.enabled,
+      requestId,
+    })
+    return
+  }
+  if (
+    entry.action === 'bindSession' &&
+    typeof entry.sessionId === 'string' &&
+    entry.sessionId.trim()
+  ) {
+    const sessionId = entry.sessionId.trim()
+    observeSession(sessionId)
+    log({ event: 'control-bind-session', sessionId, requestId })
+    return
+  }
+  log({ event: 'control-ignored', action: entry.action, requestId })
+}
+
+function startControlWatcher(ctx) {
+  const stop = () => {
+    if (controlTimer) {
+      clearInterval(controlTimer)
+      controlTimer = null
+    }
+  }
+  const poll = () => {
+    const entry = readJson(CONTROL_FILE)
+    if (!entry) return
+    applyControlRequest(entry)
+  }
+  // A request left over from before the engine restart must not replay. The
+  // voice-board plugin writes a fresh requestId for each user action.
+  const existing = readJson(CONTROL_FILE)
+  if (existing && typeof existing === 'object' && typeof existing.requestId === 'string') {
+    lastControlId = existing.requestId
+    log({ event: 'control-stale-ignored', requestId: lastControlId })
+  }
+  controlTimer = setInterval(poll, 250)
+  controlTimer.unref?.()
+  try {
+    ctx.effect?.(() => () => stop(), 'stackchan-takeover: control watcher')
+  } catch {}
 }
 
 function getController() {
@@ -278,6 +538,7 @@ async function resolveSession(sessionId) {
 
 function observeSession(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) return
+  refreshEnabledFromStored()
   if (runtime.sessionId !== sessionId) {
     runtime.sessionId = sessionId
     runtime.workspace = null
@@ -291,12 +552,64 @@ function observeSession(sessionId) {
   }
 }
 
+function scopeSessionId(scope) {
+  return typeof scope?.sessionId === 'string' && scope.sessionId ? scope.sessionId : null
+}
+
+// Read-only snapshot for the unified device panel. It deliberately does not
+// observe or clear a session: panel polling must never change robot routing.
+export function readTakeoverUiState() {
+  const stored = readStoredState()
+  const source = stored || runtime
+  return {
+    enabled: source.enabled === true,
+    sessionId: source.sessionId || null,
+    workspace: source.workspace || null,
+    role: source.role || null,
+  }
+}
+
+// User-initiated toggle from the unified device panel. The takeover plugin
+// remains the only owner of runtime state, taking the exact same path as its
+// own capsule toggle.
+export function toggleTakeoverFromUi(scope, source = 'panel') {
+  const sessionId = scopeSessionId(scope)
+  refreshEnabledFromStored()
+  if (sessionId) observeSession(sessionId)
+  runtime.enabled = !runtime.enabled
+  persistState()
+  broadcast()
+  log({
+    event: 'toggle',
+    source,
+    enabled: runtime.enabled,
+    sessionId: runtime.sessionId,
+    role: runtime.role,
+  })
+  return { enabled: runtime.enabled }
+}
+
+// User-initiated "align current chat" from the unified device panel. This is
+// the same sync the StackChan status strip does when tapped.
+export function syncTakeoverFromUi(scope, source = 'panel') {
+  const sessionId = scopeSessionId(scope)
+  refreshEnabledFromStored()
+  if (sessionId) {
+    observeSession(sessionId)
+    log({ event: 'panel-sync', source, sessionId })
+    return { sessionId, enabled: runtime.enabled }
+  }
+  clearUnboundSession()
+  log({ event: 'panel-sync-unbound', source })
+  return { sessionId: null, enabled: runtime.enabled }
+}
+
 function sessionIdOf(session) {
   const id = session?.id ?? session?.sessionId
   return typeof id === 'string' && id ? id : null
 }
 
-export function evaluateStackchanToolCall({ name: toolName, cwd, sessionId }) {
+export function evaluateStackchanToolCall({ name: toolName, cwd, sessionId, args }) {
   if (typeof toolName !== 'string' || !toolName.startsWith(STACKCHAN_PREFIX)) {
     return { applies: false }
   }
@@ -307,8 +620,65 @@ export function evaluateStackchanToolCall({ name: toolName, cwd, sessionId }) {
   const workspace = matchWorkspace(policy.workspaces, cwd)
   if (!workspace) return { applies: false }
 
-  const state = readStoredState()
   const tool = toolName.slice(STACKCHAN_PREFIX.length)
+  const remoteMode = readRemoteControlState()
+  if (remoteMode.enabled && remoteMode.modeId) {
+    const lease = readRemoteLeaseState()
+    const leaseActive =
+      lease.enabled === true &&
+      lease.modeId === remoteMode.modeId &&
+      lease.sessionId === sessionId &&
+      lease.expiresAt > Date.now() &&
+      (!lease.role || lease.role === workspace.role)
+    if (leaseActive) {
+      if (!policy.remoteAllowedTools.includes(tool)) {
+        return {
+          applies: true,
+          allowed: false,
+          reason: `2.16 遥控模式下，工具 ${tool} 不开放（StackChan 本轮只做身体动作或按开关拍照）。`,
+        }
+      }
+      if (tool === 'take_photo' && !(remoteMode.photoAllowed && lease.photoAllowed)) {
+        return {
+          applies: true,
+          allowed: false,
+          reason: '2.16 遥控没有开启拍照；先打开「2.16 拍照」，并且只在你明确让它拍一张时才拍。',
+        }
+      }
+      if (
+        tool === 'set_avatar' &&
+        args &&
+        typeof args === 'object' &&
+        typeof args.face === 'string' &&
+        args.face.trim().toLowerCase() === 'off'
+      ) {
+        return {
+          applies: true,
+          allowed: false,
+          reason: '2.16 遥控模式下不能用 off 收起机器人头像。',
+        }
+      }
+      return {
+        applies: true,
+        allowed: true,
+        mode: 'remote',
+        workspace: workspace.key,
+        role: workspace.role,
+        tool,
+      }
+    }
+    // Remote mode keeps StackChan silent for the whole mode, not just the
+    // 2.16 turn. Even a normal takeover turn must not make it speak or listen.
+    if (REMOTE_FORBIDDEN_TOOLS.has(tool)) {
+      return {
+        applies: true,
+        allowed: false,
+        reason: `2.16 遥控已开启，StackChan 暂时静音，不能调用 ${tool}。`,
+      }
+    }
+  }
+
+  const state = readStoredState()
   if (!state || state.enabled !== true) {
     return { applies: true, allowed: false, reason: '机器人接管已关闭，现在不能操作 StackChan。' }
   }
@@ -325,6 +695,7 @@ export function evaluateStackchanToolCall({ name: toolName, cwd, sessionId }) {
   return {
     applies: true,
     allowed: true,
+    mode: 'takeover',
     workspace: workspace.key,
     role: workspace.role,
     tool,
@@ -348,12 +719,18 @@ function installGuard(ctx) {
           const cwd = exec?.agent?.session?.header?.cwd
           const sessionId = exec?.agent?.session?.id
           try {
-            const decision = evaluateStackchanToolCall({ name: toolName, cwd, sessionId })
+            const decision = evaluateStackchanToolCall({
+              name: toolName,
+              cwd,
+              sessionId,
+              args: exec?.arguments,
+            })
             if (!decision.applies) return undefined
             if (decision.allowed) {
               log({
                 event: 'guard-allow',
                 tool: decision.tool,
+                mode: decision.mode || null,
                 cwd,
                 sessionId,
                 role: decision.role,
@@ -415,6 +792,7 @@ export function apply(ctx) {
     version: PLUGIN_VERSION,
     enabled: runtime.enabled,
     sessionId: runtime.sessionId,
+    remoteEnabled: readRemoteControlState().enabled,
   })
 
   // The App caches chat pages: returning to an already-opened chat does not
@@ -463,6 +841,7 @@ export function apply(ctx) {
     dctx.dshGo.on('toggle-takeover', (scope, event) => {
       const zh = !String(event?.locale ?? '').toLowerCase().startsWith('en')
       try {
+        refreshEnabledFromStored()
         if (typeof scope?.sessionId === 'string' && scope.sessionId) {
           observeSession(scope.sessionId)
         }
@@ -549,4 +928,5 @@ export function apply(ctx) {
   })
 
   installGuard(ctx)
+  startControlWatcher(ctx)
 }

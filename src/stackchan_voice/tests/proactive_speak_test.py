@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +15,11 @@ from aiohttp import web
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
+
+_REMOTE_TEST_DIR = tempfile.TemporaryDirectory(prefix="stackchan-proactive-remote-")
+_REMOTE_TEST_FILE = Path(_REMOTE_TEST_DIR.name) / "remote.json"
+_REMOTE_TEST_FILE.write_text('{"enabled": false}', encoding="utf-8")
+os.environ["STACKCHAN_REMOTE_CONTROL"] = str(_REMOTE_TEST_FILE)
 
 import auto_voice  # noqa: E402
 from stackchan_mcp import stdio_server  # noqa: E402

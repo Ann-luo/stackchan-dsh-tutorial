@@ -1,6 +1,8 @@
-# StackChan × DeepSeek Harness：把桌面机器人接成你的本地多角色语音终端
+# StackChan × 2.16 语音板 × DeepSeek Harness：把桌面机器人和随身语音板接成本地多角色语音终端
 
-这是一个“折腾记录 + 可照着做”的开源仓库：把 M5Stack 的 StackChan（CoreS3）接到手机上的 DeepSeek Harness（DSH），让它成为当前对话角色的**耳朵和嘴**，并支持：
+这是一个“折腾记录 + 可照着做”的开源仓库：把 M5Stack 的 StackChan（CoreS3）和微雪的 2.16 随身语音板接到手机上的 DeepSeek Harness（DSH），让它们成为当前对话角色的**耳朵和嘴**。**两块设备是独立的**：下面先是 StackChan 的主教程，2.16 语音板篇在 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)，可选联动在 [docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md)。
+
+**StackChan 部分支持：**
 
 - 点击屏幕说一句 → 语音识别 → 当前角色回复 → 用该角色自己的 TTS 声音播放；
 - **连续主动听**：语音说「开启主动听 / 关闭主动听」，或直接打字「开启主动听 / 关闭主动听」；
@@ -9,12 +11,18 @@
 - 摸头互动、主动开口、状态栏/胶囊显示控制权。
 - 抵抗短噪声：1–2 个字的纯语气词（如「哇」「哦」「呜」「嗯」）在提交给角色前会被丢弃，不会变成角色会话里的一轮用户消息。
 
+**2.16 语音板部分（新增）支持：**
+
+- 微雪 ESP32-S3-Touch-AMOLED-2.16 按键说话 → 当前角色回复 → 角色音色从 2.16 喇叭播放；普通话题不接；
+- 可选 2.16 屏幕 Q 版表情（3 组 × 7 类）、App「设备」面板、随 DSH 引擎自动启停 2.16 网关；
+- 可选 2.16 遥控 StackChan：2.16 当耳朵和嘴，StackChan 静音只做身体动作，拍照另有独立开关。
+
 > **重要说明**
-> 1. 这是一个非官方 DIY 项目，不保证与未来的 StackChan 固件、DSH 版本兼容。
+> 1. 这是一个非官方 DIY 项目，不保证与未来的 StackChan 固件、2.16 固件、DSH 版本兼容。
 > 2. 文字/语音会经过你选择的 ASR / TTS 云服务，请自行确认隐私与费用。
 > 3. **不要**把真实 token、API Key、session ID、热点密码、设备 MAC、个人工作区路径提交到仓库；本仓库已脱敏，示例配置均需替换成你自己的值。
 > 4. 本方案**没有字幕**：机器人屏幕显示头像，文字内容看手机上的 DSH 对话即可。字幕需要改固件/UI，不在本仓库范围内。
-> 5. 刷机部分需要 Windows/Linux 电脑配合。刷机章节已按 Windows + esptool 5.7.0 实测补全；不同硬件/固件版本仍请以官方 release 和 [docs/FLASHING.md](docs/FLASHING.md) 为准。
+> 5. 刷机部分需要 Windows/Linux 电脑配合。StackChan 刷机章节和 2.16 的电脑端刷机/调试都已按 Windows + esptool 5.7.0 实测补全：StackChan 见 [docs/FLASHING.md](docs/FLASHING.md)，2.16 见 [docs/FLASHING_216.md](docs/FLASHING_216.md)。不同硬件/固件版本仍请以官方 release 为准。
 
 ---
 
@@ -42,12 +50,20 @@
 - 可选：每个角色一套 24 帧（16 表情）上半身头像包；切换角色对话时头像自动跟着换，右上角显示电量/充电闪电，换完自动恢复眨眼；详见 [docs/16-EXPRESSIONS.md](docs/16-EXPRESSIONS.md)；
 - 角色调用机器人工具受白名单保护，`say`/`listen`、网关配置、GPIO/I2C、刷机等不开放。
 
+**2.16 语音板部分（第二块设备）**
+
+- 按 2.16 最左侧 BOOT 说话，当前打开的 DSH 角色通过 2.16 的喇叭回话；普通话题不接，不会回退到默认角色；
+- 2.16 语音板可以有自己的 ASR/TTS 配置和角色音色，和 StackChan 的 `auto_voice.py` 是两套进程；
+- 可选：2.16 的 Q 版 7 类表情、App「设备」面板（2.16 开关/在线/电量/音量/亮度）、自动启停 2.16 网关；
+- 可选：在 2.16 当前语音轮次里遥控 StackChan（转头/表情/灯），StackChan 静音；拍照要另开小开关，详见 [docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md)。
+
 ## 2. 你需要准备什么
 
 | 项目 | 说明 |
 |---|---|
 | 机器人 | M5Stack StackChan（CoreS3 / ESP32-S3），带舵机、屏幕、麦克风、喇叭 |
 | 刷机电脑 | Windows 或 Linux；用于备份原厂 Flash、刷 `kisaragi-mochi/stackchan-mcp` 固件（见 [docs/FLASHING.md](docs/FLASHING.md)） |
+| 2.16 语音板 | 微雪 ESP32-S3-Touch-AMOLED-2.16（可选带电池版）；官方小智固件；备份、刷机、配网/OTA 见 [docs/FLASHING_216.md](docs/FLASHING_216.md) |
 | 主机 | 一台 Android 手机（DSH Go + 引擎 + Ubuntu proot），或一台 Linux 机器；必须能常开并和机器人处在同一 2.4GHz 局域网/热点 |
 | DSH | DeepSeek Harness App/引擎（本项目在 2026-12 的版本上开发；参考环境为 DSH Go 2.0.0 / 引擎 0.3.0-rc.2） |
 | Python | 3.12（本项目使用 Android Ubuntu proot 内的 Python 3.12） |
@@ -56,6 +72,8 @@
 
 > 当前仓库不包含固件二进制；固件来自上游项目：
 > <https://github.com/kisaragi-mochi/stackchan-mcp>（镜像基于 xiaozhi-esp32）。请按上游 README 与你实际到手的硬件操作。
+>
+> 2.16 语音板使用官方小智固件，电脑端刷机/调试部分单独放在 [docs/FLASHING_216.md](docs/FLASHING_216.md)；仓库不包含 2.16 固件或官方资源包二进制。
 
 ## 3. 整体架构
 
@@ -90,6 +108,8 @@
 | 8766 | 网关 HTTP：设备录音上传/音频 hook、TTS PCM 播放（`/pcm`）、连续听采集（`/hands_free_listen`） |
 | 8767 | 本地 OTA 服务（设备 OTA 地址 `http://<HOST>:8767/xiaozhi/ota/`） |
 | 8768 | `auto_voice.py` 语音服务（`/voice`、`/speak`、`/hands_free/start|stop`、`/health`） |
+| 8791 | 2.16 语音板 `voice-terminal` 网关（WebSocket + 本机 OTA/资源，详见 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)） |
+| 3080 | 本仓库示例的 DSH 本机 Web/语音桥地址（按你的环境；桥路由如 `/dsh-voice-bridge-example`） |
 
 **身份与路由：**
 
@@ -98,17 +118,37 @@
 - DSH Go 原生插件 `local-stackchan-takeover` 负责：跟随当前对话、机器人工具守卫、状态栏/胶囊、以及新对话无会话时清空旧路由；
 - 角色只能使用白名单工具（白名单外的工具默认拒绝；特别地 **不开放原始 `say`/`listen`**）。
 
+**2.16 语音板（独立链路，见 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)）：**
+
+```
+2.16 语音板（官方小智固件）
+        │  WebSocket :8791
+        ▼
+voice-terminal（Node 网关；local-voice-gateway 随 DSH 引擎启停）
+  · ASR / TTS / 角色路由 / 2.16 设备控制
+        │  HTTP /say（DSH 本机语音桥）
+        ▼
+DSH 当前角色会话（角色工作区匹配 roleRouting）
+```
+
+- 2.16 也读 `local-stackchan-takeover` 维护的 `voice_state.json`，但它**不需要 StackChan 硬件**；只跑 2.16 时也要装这个插件来记录当前对话角色；
+- 2.16 的网关、插件和配置在 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)；StackChan 原链路和 2.16 互不占端口；
+- 2.16 遥控 StackChan 是额外联动：2.16 每轮语音发放 180 秒临时许可，`local-stackchan-takeover` 守卫只放行身体动作，StackChan 的 `auto_voice.py` 同时静音；详见 [docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md)。
+
 ## 4. 仓库结构
 
 ```
 README.md                        本文件（总教程）
 LICENSE                          MIT（本仓库自有代码）
-licenses/                        上游第三方许可证（stackchan-mcp 等）
+licenses/                        上游第三方许可证（stackchan-mcp 等）+ voice-terminal 许可说明
 docs/
   ARCHITECTURE.md                组件、协议、启动顺序、状态机
   VOICE_AND_ROLES.md             ASR/TTS、音色、命令行/打字口令、VAD 调参
   TROUBLESHOOTING.md             踩坑与排障（含状态栏无会话、回声、重启瞬态）
   FLASHING.md                    刷机、备份、配网和本地 OTA（已补全）
+  2.16-VOICE-BOARD.md            2.16 语音板接入 DSH（第二块设备）
+  2.16-REMOTE-CONTROL.md         2.16 遥控 StackChan + 独立拍照开关（可选联动）
+  FLASHING_216.md                2.16 电脑端刷机/调试（备份、刷写、配网、恢复）
 config/
   cordis.patch.example.yml       DSH profile 的 MCP 配置示例（需替换占位符）
   takeover_policy.example.json   角色工作区/白名单示例
@@ -116,13 +156,21 @@ config/
   avatar_roles.example.json      角色 → 头像生成脚本/输出包映射示例
   notify.example.yml             摸头 JSONL 通知配置示例
   hands_free_tuning.json         连续听 VAD 参数
+  voice_terminal.example.json    2.16 voice-terminal 配置示例（含 DSH/角色路由）
 src/
   stackchan_mcp/                 需要覆盖进 stackchan-mcp venv 的 13 个修改文件
   stackchan_voice/               语音服务、TTS 适配、连续听网关、头像生成模板、自检（脱敏）
   stackchan_voice/tests/         离线测试
   dsh-voice-bridge/              DSH 语音桥插件（Cordis）
-  local-stackchan-takeover/      DSH Go 原生接管插件
+  local-stackchan-takeover/      DSH Go 原生接管插件（含 2.16 遥控守卫）
+  local-voice-board/             DSH Go 原生「设备」面板插件（2.16 + StackChan）
+  local-voice-gateway/           随 DSH 引擎启停 2.16 voice-terminal 的插件
+  voice_terminal/                2.16 网关新增文件、Q 脸脚本、测试和安装说明
   skills/stackchan-robot/        共享给角色的技能说明
+  skills/voice-board-216/        2.16 语音板换表情技能
+patches/
+  firmware-16faces.patch         16 表情固件补丁
+  voice-terminal-dsh-216.patch   2.16 voice-terminal 的 DSH/角色路由/遥控补丁
 ```
 
 > 路径说明：脚本和示例配置里出现的 `/root/workspace/...` 只是作者环境下的**通用示例路径**；请按你的安装位置统一修改。角色工作区、角色名、会话 ID 等全部是占位符。
@@ -206,6 +254,8 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 
 把 `src/skills/stackchan-robot/SKILL.md` 复制到你的 DSH skills 目录（如 `~/.dsh/skills/stackchan-robot/SKILL.md`）。角色通过该技能知道何时调用 `load_tools`、`speak`、`hands_free`，以及不要碰 `say`/`listen`。如果角色旧会话里缓存了旧版技能，让它重新加载技能或新开对话。
 
+> 2.16 语音板还需要 `local-voice-board`、`local-voice-gateway`、新版接管插件和 2.16 技能，见 5.8。
+
 ### 5.5 配置角色与音色
 
 1. 复制 `config/takeover_policy.example.json` 为 `tools/stackchan-mcp/takeover_policy.json`，将工作区路径、角色名、TTS 引擎替换为你自己的设置；
@@ -248,6 +298,29 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 - **生效**：改 `avatar_roles.json` 后需要热重载网关才会读取；只改素材或生成脚本不用重启，下次切角色/电量刷新时会重新生成。
 - **注意**：头像图片和生成素材不放进仓库；不要把真实角色名、工作区、会话 ID、IP 或设备信息提交到公开仓库。
 
+### 5.8 2.16 语音板（第二块设备）
+
+只玩 2.16 不需要 StackChan 机器人。完整步骤、配置字段和排障见 **[docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)**。最短路径：
+
+1. 电脑端先完成 2.16 的刷机/配网/串口调试，见 [docs/FLASHING_216.md](docs/FLASHING_216.md)；
+2. 除了主教程的 `dsh-voice-bridge`，再装 `local-stackchan-takeover`（没有机器人也装，它负责记录当前打开的 DSH 对话）；然后装 2.16 用的 `local-voice-board` 和 `local-voice-gateway`（安装命令见 2.16 篇）；
+3. 拉上游 `voice-terminal`（提交 `96b1617`）→ 应用 `patches/voice-terminal-dsh-216.patch` → 复制 `src/voice_terminal/` 的新增文件 → `npm install`；
+4. 以 `config/voice_terminal.example.json` 为模板生成 `voice-terminal/config.json`：改 `boardToken`、`publicWsUrl`/`publicHttpUrl`、`dshBridge*`、`roleRouting` 和 ASR/TTS secrets；
+5. 把 `src/skills/voice-board-216/SKILL.md` 放进 DSH skills；要玩 2.16 遥控 StackChan 再装新版 `stackchan-robot` 技能；
+6. 重启引擎，按 2.16 最左侧 BOOT；在 App 的「设备」面板确认 2.16 开关、角色、在线状态；按 2.16 BOOT 说话测试。
+
+- **Q 版表情是可选进阶**：2.16 的 Q 脸素材、字体、模型和 `assets.bin` 不在仓库里；脚本和映射模板在 `src/voice_terminal/`，步骤见 2.16 篇第 7 节。先跑通语音再折腾表情，记住 **320×240** 比 480×360 稳。
+- **普通话题不接**：工作区不在 `roleRouting.routes`、会话不存在、或 App 还没对齐当前对话时，2.16 这一句不会发给任何角色。先在角色对话里发消息或点「对齐当前对话」。
+- **2.16 待机可能显示离线**：官方固件待机不保持 WebSocket，按 BOOT 上线是正常行为；别把面板“待命（按 BOOT 说话）”当成坏了。
+
+### 5.9 2.16 遥控 StackChan（可选联动）
+
+把两块设备串起来时：2.16 当耳朵和嘴，StackChan 静音只做身体动作；遥控开关和拍照开关都在「设备」面板里，默认关。完整步骤见 **[docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md)**。
+
+- 需要两块设备分别跑通，并使用本仓库最新版 `local-stackchan-takeover`（0.4.1+）、`local-voice-board`（0.4.1+）、`src/stackchan_voice/auto_voice.py`；
+- 2.16 每轮语音只发 180 秒、限会话/模式的临时许可；普通 App 对话拿不到这个许可；
+- 拍照是遥控内的独立小开关，关遥控/重开遥控会重置；只允许在明确要求时拍；详见 2.16 遥控篇“拍照的边界”。
+
 ## 6. 使用方式
 
 ### 6.1 单句录音
@@ -289,6 +362,14 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 - 角色可以调用 MCP 工具 `speak` 用自己声音说一句（≤200 字）；机器人忙或正在监听时会拒绝；
 - `local-stackchan-takeover` 会把工具调用限制在当前会话 + 白名单内。
 
+### 6.4 2.16 语音板
+
+- 打开「设备」面板，确认 2.16 开着、角色显示当前对话；按 2.16 最左侧 **BOOT** 唤醒，等它上线后说话；
+- 2.16 的语音只进当前绑定的角色会话；切到普通对话或别的角色后，下一轮语音跟着换；只切页面没发消息时，发一句或点「对齐当前对话」；
+- 面板可看 2.16 在线/电量/网络/音量/亮度，也可开关 2.16；Q 版表情和 2.16 的 `[face:xxx]` 由 `voice-board-216` 技能处理；
+- 2.16 待机断开 WebSocket 是正常行为；不会自己常驻；常亮/自动唤醒需要另改固件；
+- 2.16 遥控 StackChan 的用法见 5.9 和 [docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md)。
+
 ## 7. 已知限制与排障
 
 - **没有字幕**：屏幕是头像/状态，文字在手机 DSH 对话里看；字幕需要改固件（本仓库不做）。
@@ -299,6 +380,7 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 - **热点/配网**：机器人保存的 Wi-Fi 密码与热点名需匹配；换密码后可能重新配网。
 - **配网后卡在 xiaozhi.me 激活**：设备连上了 Wi-Fi 但串口反复 `Activating...`、屏幕显示激活码时，先检查配网页 Advanced 的 Custom OTA URL 是否指向 `http://<HOST_IP>:8767/xiaozhi/ota/`，以及主机 `STACKCHAN_LOCAL_OTA_HOST` 是否绑定到机器人能访问的热点 IP。只填 WebSocket URL/token 不够；gateway 的本地 OTA stub 就是为跳过这一步准备的。
 - 详细排障见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)；组件细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；语音与角色见 [docs/VOICE_AND_ROLES.md](docs/VOICE_AND_ROLES.md)。
+- **2.16 的离线/待机、普通话题不接、Q 脸白屏/吞音、2.16 网关自动启动**：见 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md) 第 8 节；2.16 遥控 StackChan 的权限/拍照/静音问题见 [docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md) 第 7 节。
 
 ## 8. 隐私与安全
 
@@ -307,19 +389,25 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 - 机器人不应放在能录制他人隐私的环境里长期开麦；连续听只在明确开启时工作；
 - 公开部署时给仪表/控制接口加鉴权，别把网关端口暴露到公网；
 - 三个角色共享一台机器人意味着“谁当前接管谁就能听/说”，不要把它当作保密通信设备。
+- 2.16 语音板没有声纹识别，放在公共区域同样要先告知；它的 ASR/TTS 也走你配置的云服务；
+- 2.16 遥控 StackChan 时，整个遥控模式期间 StackChan 静音；拍照是独立小开关，默认关、关遥控/重开遥控会重置；图片进当前角色会话，当前不会自动清理 captures 目录；
+- 2.16 的 Q 版原图、字体、唤醒模型、`assets.bin` 和设备配置、真实 token/会话 ID 不要提交到仓库。
 
 ## 9. 刷机与电脑端分工
 
-刷机步骤已补全，见 [docs/FLASHING.md](docs/FLASHING.md)。分工：
+StackChan 和 2.16 的刷机步骤都已按 Windows 实测补全，分别见 [docs/FLASHING.md](docs/FLASHING.md) 和 [docs/FLASHING_216.md](docs/FLASHING_216.md)。分工：
 
-- 电脑端：备份 16MB Flash 并校验；用 esptool 擦除和刷入；用 115200 串口日志确认启动；配网时填 Wi-Fi、WebSocket URL/token 和**本地 OTA 地址**；确认设备不再卡在 xiaozhi.me 激活。
+- StackChan 电脑端：备份 16MB Flash 并校验；用 esptool 擦除和刷入；用 115200 串口日志确认启动；配网时填 Wi-Fi、WebSocket URL/token 和**本地 OTA 地址**；确认设备不再卡在 xiaozhi.me 激活。
 - 主机端：DSH、MCP 网关、`STACKCHAN_LOCAL_OTA_HOST`/8767、语音服务、插件、角色路由与自检。
 - 设备端：2.4GHz Wi-Fi、屏幕/舵机/音频/触摸；首次整包写 `0x0`，不要把 `xiaozhi.bin` 当成首次刷写。
+- 2.16 电脑端：备份原厂 16MB Flash、整片刷官方小智 2.5.2 固件、配网/OTA、电脑端串口调试与恢复；具体见 [docs/FLASHING_216.md](docs/FLASHING_216.md)。
+- 2.16 主机端：`voice-terminal`（上游 + 本仓库补丁/新增文件）、DSH 语音桥、角色路由、3 个 DSH 插件（`local-stackchan-takeover`/`local-voice-board`/`local-voice-gateway`）、Q 版表情（可选）；见 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)。
 
 ## 10. 许可证与致谢
 
 - 本仓库自有代码以 **MIT License** 发布（见 [LICENSE](LICENSE)）。
 - `src/stackchan_mcp/` 中修改自 [kisaragi-mochi/stackchan-mcp](https://github.com/kisaragi-mochi/stackchan-mcp) 的文件保留其 MIT 许可与版权声明；上游项目还包含 GPL-3.0 的 SCServo 舵机 SDK（本仓库未包含固件二进制/SDK，如分发固件请遵循其许可证）。
+- 2.16 语音网关来自 [airem2024/voice-terminal](https://github.com/airem2024/voice-terminal)；**上游没有 LICENSE 文件**，本仓库不复制上游完整源码，只提供补丁和新增文件，详见 [licenses/voice-terminal-NOTICE.md](licenses/voice-terminal-NOTICE.md)。使用前请自行获取上游并遵守其条款。
 - xiaozhi-esp32、DeepSeek Harness、M5Stack StackChan 及相关 TTS/ASR 服务归各自作者/厂商所有。
 
 ---

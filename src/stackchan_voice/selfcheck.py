@@ -547,6 +547,26 @@ def main() -> int:
     else:
         print("SKIP proactive speak tests (test file missing)")
 
+    remote_test = BASE / "tests/remote_control_test.py"
+    if remote_test.is_file():
+        venv_python = BASE / "venv/bin/python"
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        try:
+            proc = subprocess.run(
+                [python_exe, str(remote_test)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=str(BASE),
+                check=False,
+            )
+            tail = (proc.stdout.strip().splitlines() or [""])[-1]
+            report(proc.returncode == 0, "2.16 remote mute tests", tail)
+        except Exception as exc:
+            report(False, "2.16 remote mute tests", str(exc))
+    else:
+        print("SKIP 2.16 remote mute tests (test file missing)")
+
     hands_free_tool_test = BASE / "tests/hands_free_tool_test.py"
     if hands_free_tool_test.is_file():
         venv_python = BASE / "venv/bin/python"

@@ -1,10 +1,10 @@
 {
   "name": "local-stackchan-takeover",
-  "version": "0.3.5",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
-  "description": "StackChan takeover switch, current-conversation routing, robot tool control and typed hands-free listening commands.",
+  "description": "StackChan takeover switch, current-conversation routing, robot tool control, device-panel control requests, and the 2.16 remote body/photo guard.",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

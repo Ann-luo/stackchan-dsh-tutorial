@@ -33,5 +33,20 @@
     "get_device_info",
     "get_touch_state",
     "get_off_timeout"
+  ],
+  "remoteAllowedTools": [
+    "load_tools",
+    "move_head",
+    "get_head_angles",
+    "set_avatar",
+    "take_photo",
+    "set_blink",
+    "set_led",
+    "set_leds",
+    "set_all_leds",
+    "clear_leds",
+    "get_status",
+    "get_device_info",
+    "get_touch_state"
   ]
 }

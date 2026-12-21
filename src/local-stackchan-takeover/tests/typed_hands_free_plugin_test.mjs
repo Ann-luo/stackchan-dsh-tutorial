@@ -11,13 +11,12 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const here = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_INDEX =
   process.env.STACKCHAN_TAKEOVER_PLUGIN_INDEX ||
-  resolve(here, '../lib/index.js')
+  fileURLToPath(new URL('../lib/index.js', import.meta.url))
 const ROLE_CWD = '/tmp/stackchan-fake-role'
 const OTHER_ROLE_CWD = '/tmp/stackchan-fake-other-role'
 const NORMAL_CWD = '/root/workspace'
@@ -34,7 +33,22 @@ writeFileSync(
       [ROLE_CWD]: { role: '测试角色' },
       [OTHER_ROLE_CWD]: { role: '角色二' },
     },
-    allowedTools: ['load_tools', 'speak', 'hands_free', 'get_status'],
+    allowedTools: ['load_tools', 'speak', 'hands_free', 'get_status', 'move_head'],
+    remoteAllowedTools: [
+      'load_tools',
+      'move_head',
+      'get_head_angles',
+      'set_avatar',
+      'take_photo',
+      'set_blink',
+      'set_led',
+      'set_leds',
+      'set_all_leds',
+      'clear_leds',
+      'get_status',
+      'get_device_info',
+      'get_touch_state',
+    ],
   }),
 )
 
@@ -52,15 +66,32 @@ function baseState(overrides = {}) {
   }
 }
 
-async function newHarness(state) {
+async function newHarness(state, options = {}) {
   const id = ++caseCounter
   const stateFile = join(temp, `state-${id}.json`)
   const logFile = join(temp, `takeover-${id}.log`)
+  const controlFile = join(temp, `control-${id}.json`)
+  const remoteControlFile = join(temp, `remote-control-${id}.json`)
+  const remoteLeaseFile = join(temp, `remote-lease-${id}.json`)
   writeFileSync(stateFile, JSON.stringify(state, null, 2))
+  writeFileSync(
+    remoteControlFile,
+    JSON.stringify({ enabled: false, modeId: null, photoAllowed: false, updatedAt: 0 }),
+  )
+  writeFileSync(
+    remoteLeaseFile,
+    JSON.stringify({ enabled: false, clearedAt: Date.now(), reason: 'test' }),
+  )
+  if (options.controlBefore) {
+    writeFileSync(controlFile, JSON.stringify(options.controlBefore, null, 2))
+  }
   const env = {
     STACKCHAN_TAKEOVER_STATE: stateFile,
     STACKCHAN_TAKEOVER_POLICY: policyFile,
     STACKCHAN_TAKEOVER_LOG: logFile,
+    STACKCHAN_TAKEOVER_CONTROL: controlFile,
+    STACKCHAN_REMOTE_CONTROL: remoteControlFile,
+    STACKCHAN_REMOTE_LEASE: remoteLeaseFile,
   }
   const previous = {}
   for (const [key, value] of Object.entries(env)) {
@@ -119,6 +150,9 @@ async function newHarness(state) {
     stripFn,
     stateFile,
     logFile,
+    controlFile,
+    remoteControlFile,
+    remoteLeaseFile,
     emitUser(sid, text, options = {}) {
       const cwd = options.cwd || ROLE_CWD
       const source = {
@@ -265,6 +299,347 @@ test('non-owner principal messages do not follow', async () => {
   await sleep(80)
   const stored = JSON.parse(readFileSync(h.stateFile, 'utf8'))
   assert.equal(stored.sessionId, ROLE_SESSION)
+})
+
+test('control request toggles takeover and binds the current chat', async () => {
+  const h = await newHarness(baseState())
+  writeFileSync(
+    h.controlFile,
+    JSON.stringify({
+      requestId: 'req-off',
+      action: 'setEnabled',
+      enabled: false,
+      at: Date.now(),
+    }),
+  )
+  await sleep(600)
+  let stored = JSON.parse(readFileSync(h.stateFile, 'utf8'))
+  assert.equal(stored.enabled, false)
+  assert.match(h.logText(), /"event":"control-set-enabled"/)
+  writeFileSync(
+    h.controlFile,
+    JSON.stringify({
+      requestId: 'req-bind',
+      action: 'bindSession',
+      sessionId: OTHER_ROLE_SESSION,
+      at: Date.now(),
+    }),
+  )
+  await sleep(600)
+  stored = JSON.parse(readFileSync(h.stateFile, 'utf8'))
+  assert.equal(stored.sessionId, OTHER_ROLE_SESSION)
+  assert.match(h.logText(), /"event":"control-bind-session"/)
+})
+
+test('a stale control request from before startup is ignored', async () => {
+  const h = await newHarness(baseState({ enabled: true }), {
+    controlBefore: {
+      requestId: 'req-stale',
+      action: 'setEnabled',
+      enabled: false,
+      at: Date.now(),
+    },
+  })
+  await sleep(600)
+  const stored = JSON.parse(readFileSync(h.stateFile, 'utf8'))
+  assert.equal(stored.enabled, true)
+  assert.match(h.logText(), /"event":"control-stale-ignored"/)
+})
+
+test('remote lease allows body tools for its role session even with takeover off', async () => {
+  const h = await newHarness(baseState({ enabled: false }))
+  const modeId = 'remote-test-mode'
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: true, modeId, updatedAt: Date.now() }),
+  )
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  for (const tool of [
+    'load_tools',
+    'move_head',
+    'get_head_angles',
+    'set_avatar',
+    'set_blink',
+    'set_led',
+    'set_leds',
+    'set_all_leds',
+    'clear_leds',
+    'get_status',
+    'get_device_info',
+    'get_touch_state',
+  ]) {
+    const decision = h.mod.evaluateStackchanToolCall({
+      name: `mcp__stackchan__${tool}`,
+      cwd: ROLE_CWD,
+      sessionId: ROLE_SESSION,
+    })
+    assert.equal(decision.allowed, true, `${tool} should be allowed by remote lease`)
+    assert.equal(decision.mode, 'remote', `${tool} should use remote mode`)
+  }
+  for (const tool of ['speak', 'hands_free', 'take_photo', 'set_volume', 'set_brightness']) {
+    const decision = h.mod.evaluateStackchanToolCall({
+      name: `mcp__stackchan__${tool}`,
+      cwd: ROLE_CWD,
+      sessionId: ROLE_SESSION,
+    })
+    assert.equal(decision.allowed, false, `${tool} should be blocked in remote lease`)
+    assert.match(decision.reason, /2\.16 遥控/)
+  }
+  const offAvatar = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__set_avatar',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+    args: { face: 'off' },
+  })
+  assert.equal(offAvatar.allowed, false, 'remote mode must not hide the avatar with off')
+  const wrongSession = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__move_head',
+    cwd: ROLE_CWD,
+    sessionId: 'session-other',
+  })
+  assert.equal(wrongSession.allowed, false, 'remote lease must not leak to another session')
+  const normalChat = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__move_head',
+    cwd: NORMAL_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(normalChat.applies, false, 'ordinary chats must never gain remote access')
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      expiresAt: Date.now() - 1,
+    }),
+  )
+  const expired = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__move_head',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(expired.allowed, false, 'expired remote lease must be denied')
+})
+
+test('remote mode keeps StackChan silent even without a lease', async () => {
+  const h = await newHarness(baseState({ enabled: true }))
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: true, modeId: 'remote-only-mode', updatedAt: Date.now() }),
+  )
+  const move = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__move_head',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(move.allowed, true, 'normal takeover body access still works without a lease')
+  assert.equal(move.mode, 'takeover')
+  for (const tool of ['speak', 'hands_free']) {
+    const decision = h.mod.evaluateStackchanToolCall({
+      name: `mcp__stackchan__${tool}`,
+      cwd: ROLE_CWD,
+      sessionId: ROLE_SESSION,
+    })
+    assert.equal(decision.allowed, false, `${tool} must stay blocked while remote mode is on`)
+    assert.match(decision.reason, /暂时静音/)
+  }
+})
+
+test('remote lease requires enabled mode and matching mode id', async () => {
+  const h = await newHarness(baseState({ enabled: false }))
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: false, modeId: null, updatedAt: Date.now() }),
+  )
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId: 'remote-stale-mode',
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  const off = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__move_head',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(off.allowed, false, 'lease must be ignored when the mode is off')
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: true, modeId: 'remote-new-mode', updatedAt: Date.now() }),
+  )
+  const mismatch = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__move_head',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(mismatch.allowed, false, 'lease from another mode id must be denied')
+})
+
+test('remote photo requires the photo switch and the per-turn snapshot', async () => {
+  const h = await newHarness(baseState({ enabled: false }))
+  const modeId = 'remote-photo-mode'
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: true, modeId, photoAllowed: true, updatedAt: Date.now() }),
+  )
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      photoAllowed: false,
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  let decision = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__take_photo',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(decision.allowed, false, 'photo must be denied when the turn did not opt in')
+  assert.match(decision.reason, /没有开启拍照/)
+
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      photoAllowed: true,
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  decision = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__take_photo',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(decision.allowed, true, 'photo should be allowed when both switches match')
+  assert.equal(decision.mode, 'remote')
+
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: true, modeId, photoAllowed: false, updatedAt: Date.now() }),
+  )
+  decision = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__take_photo',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(decision.allowed, false, 'turning the photo switch off must revoke photo immediately')
+
+  writeFileSync(
+    h.remoteControlFile,
+    JSON.stringify({ enabled: true, modeId, photoAllowed: true, updatedAt: Date.now() }),
+  )
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      photoAllowed: true,
+      expiresAt: Date.now() - 1,
+    }),
+  )
+  decision = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__take_photo',
+    cwd: ROLE_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(decision.allowed, false, 'expired photo lease must be denied')
+  const normalChat = h.mod.evaluateStackchanToolCall({
+    name: 'mcp__stackchan__take_photo',
+    cwd: NORMAL_CWD,
+    sessionId: ROLE_SESSION,
+  })
+  assert.equal(normalChat.applies, false, 'ordinary chat must not get remote photo access')
+})
+
+test('toggleRemoteFromUi owns the switch, issues a new mode id, and clears leases', async () => {
+  const h = await newHarness(baseState({ enabled: true }))
+  assert.equal(h.mod.readRemoteUiState().enabled, false)
+  const on = h.mod.toggleRemoteFromUi({}, 'test')
+  assert.equal(on.enabled, true)
+  assert.match(on.modeId, /^remote-/)
+  const stored = JSON.parse(readFileSync(h.remoteControlFile, 'utf8'))
+  assert.equal(stored.enabled, true)
+  assert.equal(stored.modeId, on.modeId)
+  assert.equal(JSON.parse(readFileSync(h.remoteLeaseFile, 'utf8')).enabled, false)
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId: on.modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  assert.equal(h.mod.readRemoteUiState().leaseActive, true)
+  const off = h.mod.toggleRemoteFromUi({}, 'test')
+  assert.equal(off.enabled, false)
+  assert.equal(JSON.parse(readFileSync(h.remoteLeaseFile, 'utf8')).enabled, false)
+  assert.equal(h.mod.readRemoteUiState().enabled, false)
+})
+
+test('toggleRemotePhotoFromUi is a separate opt-in and resets with remote mode', async () => {
+  const h = await newHarness(baseState({ enabled: true }))
+  assert.throws(
+    () => h.mod.toggleRemotePhotoFromUi({}, 'test'),
+    /remote mode is off/,
+  )
+  const on = h.mod.toggleRemoteFromUi({}, 'test')
+  let stored = JSON.parse(readFileSync(h.remoteControlFile, 'utf8'))
+  assert.equal(stored.photoAllowed, false, 'enabling remote mode must start with photo off')
+
+  writeFileSync(
+    h.remoteLeaseFile,
+    JSON.stringify({
+      enabled: true,
+      modeId: on.modeId,
+      sessionId: ROLE_SESSION,
+      role: '测试角色',
+      expiresAt: Date.now() + 60_000,
+    }),
+  )
+  let result = h.mod.toggleRemotePhotoFromUi({}, 'test')
+  assert.equal(result.photoAllowed, true)
+  stored = JSON.parse(readFileSync(h.remoteControlFile, 'utf8'))
+  assert.equal(stored.photoAllowed, true)
+  assert.equal(stored.modeId, on.modeId)
+  assert.equal(h.mod.readRemoteUiState().photoAllowed, true)
+  assert.equal(
+    JSON.parse(readFileSync(h.remoteLeaseFile, 'utf8')).enabled,
+    true,
+    'toggling photo must not disturb the current turn lease',
+  )
+
+  result = h.mod.toggleRemotePhotoFromUi({}, 'test')
+  assert.equal(result.photoAllowed, false)
+  h.mod.toggleRemotePhotoFromUi({}, 'test')
+  h.mod.toggleRemoteFromUi({}, 'test')
+  stored = JSON.parse(readFileSync(h.remoteControlFile, 'utf8'))
+  assert.equal(stored.photoAllowed, false, 'turning remote mode off must reset photo permission')
+  assert.equal(h.mod.readRemoteUiState().photoAllowed, false)
 })
 
 let failed = 0

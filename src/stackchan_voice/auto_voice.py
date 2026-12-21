@@ -56,12 +56,15 @@ DEFAULT_LLM_URL = "https://api.deepseek.com/v1/chat/completions"
 DEFAULT_LLM_MODEL = "deepseek-chat"
 BACKEND_GENERIC = "generic"
 BACKEND_DSH = "dsh"
-DEFAULT_DSH_URL = "http://127.0.0.1:3080/dsh-voice-bridge-2f7a/say"
+DEFAULT_DSH_URL = "http://127.0.0.1:3080/dsh-voice-bridge-example/say"
 DEFAULT_DSH_TOKEN_FILE = "/root/workspace/tools/dsh-voice-bridge/.token"
 DEFAULT_DSH_SESSIONS_URL = (
-    "http://127.0.0.1:3080/dsh-voice-bridge-2f7a/sessions"
+    "http://127.0.0.1:3080/dsh-voice-bridge-example/sessions"
 )
 DEFAULT_VOICE_STATE_FILE = "/root/workspace/tools/stackchan-mcp/voice_state.json"
+DEFAULT_REMOTE_CONTROL_FILE = (
+    "/root/workspace/tools/stackchan-mcp/remote_control.json"
+)
 DEFAULT_TAKEOVER_POLICY_FILE = (
     "/root/workspace/tools/stackchan-mcp/takeover_policy.json"
 )
@@ -88,6 +91,7 @@ SESSION_KEY = web.AppKey("http_session", ClientSession)
 WORKER_KEY = web.AppKey("worker_task", asyncio.Task)
 STATE_KEY = web.AppKey("voice_state", dict)
 TOUCH_WATCHER_KEY = web.AppKey("touch_watcher", asyncio.Task)
+REMOTE_WATCH_KEY = web.AppKey("remote_mode_watcher", asyncio.Task)
 HANDS_FREE_KEY = web.AppKey("hands_free_state", dict)
 HANDS_FREE_TASK_KEY = web.AppKey("hands_free_task", asyncio.Task)
 HANDS_FREE_ACK_TASK_KEY = web.AppKey("hands_free_ack_task", asyncio.Task)
@@ -283,6 +287,27 @@ def _read_takeover_state() -> dict[str, Any] | None:
     }
 
 
+def _read_remote_control() -> dict[str, Any]:
+    """Read the independent 2.16 remote switch (missing file means off)."""
+    path = Path(
+        _env_str(
+            "STACKCHAN_REMOTE_CONTROL", DEFAULT_REMOTE_CONTROL_FILE
+        )
+    )
+    raw = _read_json(path)
+    if not isinstance(raw, dict):
+        return {"enabled": False, "mode_id": None}
+    mode_id = raw.get("modeId")
+    return {
+        "enabled": raw.get("enabled") is True,
+        "mode_id": mode_id.strip() if isinstance(mode_id, str) and mode_id.strip() else None,
+    }
+
+
+def _remote_control_enabled() -> bool:
+    return _read_remote_control().get("enabled") is True
+
+
 async def _fetch_session_workspace(
     session: ClientSession, session_id: str
 ) -> str | None:
@@ -324,6 +349,8 @@ async def _fetch_session_workspace(
 
 async def _resolve_route(session: ClientSession) -> dict[str, Any]:
     """Resolve the current voice target from takeover state or legacy env."""
+    if _remote_control_enabled():
+        return {"active": False, "reason": "remote-control"}
     takeover = _read_takeover_state()
     if takeover is not None:
         if takeover.get("invalid"):
@@ -700,6 +727,9 @@ async def _process_touch(
     app: web.Application,
 ) -> None:
     """Make the current takeover role respond to a head touch with a voice line."""
+    if _remote_control_enabled():
+        logger.info("ignored touch: 2.16 remote control is on")
+        return
     state: dict[str, bool] = app[STATE_KEY]
     queue: asyncio.Queue[bytes] = app[QUEUE_KEY]
     if state["busy"] or not queue.empty():
@@ -740,6 +770,9 @@ async def _process_touch(
 
         tts_engine = route.get("tts_engine") or _tts_engine()
         pcm_out = await _synthesize_reply(reply, tts_engine)
+        if _remote_control_enabled():
+            logger.info("touch reply skipped: 2.16 remote control turned on")
+            return
         result = await _push_pcm(session, pcm_out, token=token)
         logger.info(
             "played touch reply: role=%s %.2fs audio, frames=%s, total=%.2fs",
@@ -815,6 +848,38 @@ async def _watch_touches(
             raise
         except Exception as exc:
             logger.warning("touch watcher failed: %s", exc)
+            await asyncio.sleep(1.0)
+
+
+async def _watch_remote_mode(app: web.Application) -> None:
+    """Mute hands-free as soon as the independent 2.16 remote switch turns on."""
+    previous = _remote_control_enabled()
+    logger.info("remote control watcher started: enabled=%s", previous)
+    while True:
+        try:
+            await asyncio.sleep(0.5)
+            enabled = _remote_control_enabled()
+            if enabled == previous:
+                continue
+            previous = enabled
+            hs = app.get(HANDS_FREE_KEY)
+            if enabled:
+                logger.info(
+                    "2.16 remote control enabled: StackChan voice muted; stopping hands-free"
+                )
+                if isinstance(hs, dict):
+                    hs["armed"] = False
+                    stop_event = hs.get("stop_event")
+                    if isinstance(stop_event, asyncio.Event):
+                        stop_event.set()
+            else:
+                logger.info(
+                    "2.16 remote control disabled: StackChan voice available again"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("remote control watcher failed: %s", exc)
             await asyncio.sleep(1.0)
 
 
@@ -1045,6 +1110,9 @@ async def _hands_free_loop(
     stall_count = 0
     try:
         while hs.get("armed"):
+            if _remote_control_enabled():
+                logger.info("hands-free stopped: 2.16 remote control is on")
+                break
             route = await _resolve_route(session)
             if not route.get("active") or not route.get("role"):
                 if engaged:
@@ -1110,6 +1178,9 @@ async def _hands_free_loop(
             if not hs.get("armed"):
                 break
 
+            if _remote_control_enabled():
+                logger.info("hands-free stopped: 2.16 remote control is on")
+                break
             route_now = await _resolve_route(session)
             if (
                 not route_now.get("active")
@@ -1178,6 +1249,9 @@ async def _hands_free_loop(
             _log_preview("hands-free reply", reply)
             tts_engine = route_now.get("tts_engine") or _tts_engine()
             pcm_out = await _synthesize_reply(reply, tts_engine)
+            if _remote_control_enabled():
+                logger.info("hands-free reply skipped: 2.16 remote control is on")
+                break
             result2 = await _push_pcm(session, pcm_out, token=token)
             logger.info(
                 "hands-free played reply: role=%s %.2fs audio, frames=%s",
@@ -1287,6 +1361,9 @@ async def _process_capture(
 
     tts_engine = route.get("tts_engine") or _tts_engine()
     pcm_out = await _synthesize_reply(reply, tts_engine)
+    if _remote_control_enabled():
+        logger.info("capture reply skipped: 2.16 remote control turned on")
+        return
     result = await _push_pcm(session, pcm_out, token=token)
     logger.info(
         "played reply: %.2fs audio, frames=%s, total=%.2fs",
@@ -1352,6 +1429,9 @@ async def _handle_voice(request: web.Request) -> web.Response:
     if not body.startswith(b"OggS"):
         return web.json_response({"error": "expected Ogg/Opus audio"}, status=400)
 
+    if _remote_control_enabled():
+        logger.info("ignored capture: 2.16 remote control is on")
+        return web.json_response({"ok": True, "ignored": "remote-control"})
     takeover = _read_takeover_state()
     if takeover is not None and (
         takeover.get("invalid")
@@ -1397,6 +1477,11 @@ def _hands_free_snapshot(app: web.Application) -> dict[str, Any] | None:
 async def _handle_hands_free_start(request: web.Request) -> web.Response:
     if not _request_is_authorized(request):
         return web.json_response({"error": "Unauthorized"}, status=401)
+    if _remote_control_enabled():
+        return web.json_response(
+            {"ok": False, "error": "2.16 遥控期间不能开启主动听"},
+            status=409,
+        )
     try:
         _arm_hands_free(request.app)
     except Exception as exc:
@@ -1410,6 +1495,9 @@ async def _handle_hands_free_start(request: web.Request) -> web.Response:
 
 async def _play_hands_free_stop_ack(app: web.Application) -> None:
     """Say a short goodbye in the current role's voice after an external stop."""
+    if _remote_control_enabled():
+        logger.info("hands-free stop ack skipped: 2.16 remote control is on")
+        return
     text = _env_str("STACKCHAN_HANDS_FREE_STOP_ACK_TEXT", "").strip()
     if not text:
         # The takeover plugin speaks the role's own reply to the typed
@@ -1525,6 +1613,12 @@ async def _handle_speak(request: web.Request) -> web.Response:
             status=400,
         )
 
+    if _remote_control_enabled():
+        logger.info("proactive speak blocked: 2.16 remote control is on")
+        return web.json_response(
+            {"ok": False, "error": "2.16 遥控期间 StackChan 保持静音"},
+            status=409,
+        )
     app = request.app
     state: dict[str, bool] = app[STATE_KEY]
     queue: asyncio.Queue[bytes] = app[QUEUE_KEY]
@@ -1623,6 +1717,7 @@ async def _handle_health(request: web.Request) -> web.Response:
         "STACKCHAN_TOUCH_EVENTS_FILE", DEFAULT_TOUCH_EVENTS_FILE
     )
     payload["hands_free"] = _hands_free_snapshot(request.app)
+    payload["remote_control"] = _read_remote_control()
     takeover = _read_takeover_state()
     if takeover is None:
         payload.update(
@@ -1664,6 +1759,7 @@ async def _on_startup(app: web.Application) -> None:
     app[TOUCH_WATCHER_KEY] = asyncio.create_task(
         _watch_touches(session, token, app)
     )
+    app[REMOTE_WATCH_KEY] = asyncio.create_task(_watch_remote_mode(app))
 
 
 async def _on_cleanup(app: web.Application) -> None:
@@ -1679,6 +1775,13 @@ async def _on_cleanup(app: web.Application) -> None:
         touch_watcher.cancel()
         try:
             await touch_watcher
+        except asyncio.CancelledError:
+            pass
+    remote_watcher: asyncio.Task | None = app.get(REMOTE_WATCH_KEY)
+    if remote_watcher is not None:
+        remote_watcher.cancel()
+        try:
+            await remote_watcher
         except asyncio.CancelledError:
             pass
     hands_free_task: asyncio.Task | None = app.get(HANDS_FREE_TASK_KEY)
@@ -1785,7 +1888,7 @@ async def _serve() -> None:
             await asyncio.sleep(15)
 
     logger.info(
-        "auto voice listening on http://%s:%d/voice (backend=%s tts=%s voice=%s; takeover=%s)",
+        "auto voice listening on http://%s:%d/voice (backend=%s tts=%s voice=%s; takeover=%s; remote=%s)",
         host,
         port,
         backend,
@@ -1794,6 +1897,7 @@ async def _serve() -> None:
         "off"
         if takeover_state is not None and not takeover_state.get("enabled")
         else "on" if takeover_state is not None else "none",
+        "on" if _remote_control_enabled() else "off",
     )
     try:
         await asyncio.Event().wait()
