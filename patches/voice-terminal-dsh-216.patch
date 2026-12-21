@@ -1,0 +1,955 @@
+diff --git a/asr.js b/asr.js
+index 008d5b9..7e4ee06 100644
+--- a/asr.js
++++ b/asr.js
+@@ -19,6 +19,11 @@ function cfgVal(key) {
+   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'))[key] || ''; }
+   catch (e) { return ''; }
+ }
++function apiWsUrl() {
++  const custom = String(process.env.DASHSCOPE_HOST || cfgVal('dashscopeHost') || '').trim();
++  const host = custom || 'dashscope.aliyuncs.com';
++  return `wss://${host}/api-ws/v1/inference`;
++}
+ function loadKey(envPath) {
+   if (process.env.DASHSCOPE_API_KEY) return process.env.DASHSCOPE_API_KEY.trim();
+   const p = envPath || process.env.DASHSCOPE_ENV_FILE || cfgVal('dashscopeEnvFile');
+@@ -51,7 +56,7 @@ class AsrStream extends EventEmitter {
+     this.ws = null;
+   }
+   start() {
+-    const ws = this.ws = new WebSocket(WS_URL, { headers: { Authorization: 'Bearer ' + this.key } });
++    const ws = this.ws = new WebSocket(apiWsUrl(), { headers: { Authorization: 'Bearer ' + this.key } });
+     ws.on('open', () => ws.send(JSON.stringify({
+       header: { action: 'run-task', task_id: this.taskId, streaming: 'duplex' },
+       payload: {
+diff --git a/board/server.js b/board/server.js
+index dc8fa45..df9ef91 100644
+--- a/board/server.js
++++ b/board/server.js
+@@ -32,11 +32,28 @@ class BoardServer extends EventEmitter {
+     this.bindHost = cfg.bindHost || '127.0.0.1';
+     this.ota = cfg.ota || null;   // {version,file}:配了才推固件(见 _handleHttp)
+     this.client = null;       // 单板;多卫星时改 Map(架构 九)
++    this.enabled = true;      // 2.16 网关开关(由 index.js 读 board_control.json 后调用 setEnabled)
++    this._gateRejectLogAt = 0;
+     this.sessionId = '';
+     this._mcpId = 0;          // MCP 请求自增 id
+     this._mcpWait = new Map(); // id → 等着回应的 resolver(见 /admin/mcp)
+     this._lagN = 0; this._lagSum = 0; this._lagMax = 0; this._lagHits = 0; // 下行积压统计(见 sendAudio)
+   }
++  setEnabled(on) {
++    on = on !== false;
++    if (this.enabled === on) return;
++    this.enabled = on;
++    this.emit('log', on ? '语音板开关：开（接受板子连接）' : '语音板开关：关（拒绝连接并断开当前板子）');
++    if (!on && this.client) {
++      const ws = this.client;
++      try { ws.close(4001, 'voice board off'); }
++      catch (e) { try { ws.terminate(); } catch (e2) {} }
++      const timer = setTimeout(() => {
++        try { if (ws.readyState !== WebSocket.CLOSED) ws.terminate(); } catch (e) {}
++      }, 1500);
++      timer.unref?.();
++    }
++  }
+   _okDevice(dev) { return this.allow.length === 0 || this.allow.includes((dev || '').toLowerCase()) || this.allow.includes((dev || '').toUpperCase()) || this.allow.includes(dev || ''); }
+   _handleHttp(req, res) {
+     const url = (req.url || '').split('?')[0];
+@@ -78,6 +95,29 @@ class BoardServer extends EventEmitter {
+       res.on('close', () => done('连接中断'));
+       return s.pipe(res);
+     }
++    // 2.16 Q版表情资源：板子通过 MCP self.assets.set_download_url 指向这里，
++    // 下次联网/重启时整包下载到 assets 分区（8MB）。无鉴权，只暴露这一份资源。
++    if (url === '/assets/voiceboard.bin' || url === '/assets/voiceboard-original.bin') {
++      const f = path.join(
++        __dirname,
++        '..',
++        'assets216',
++        url.endsWith('original.bin') ? 'original/assets.bin' : 'assets.bin',
++      );
++      let st = null;
++      try { st = fs.statSync(f); } catch (e) {}
++      if (!st) { res.writeHead(404); return res.end(); }
++      res.writeHead(200, {
++        'Content-Type': 'application/octet-stream',
++        'Content-Length': st.size,
++        'Cache-Control': 'no-store',
++      });
++      this.emit('log', `Q版表情资源下载开始 ${st.size} 字节`);
++      const s = fs.createReadStream(f);
++      s.on('error', () => res.destroy());
++      s.on('end', () => this.emit('log', `Q版表情资源发送完成 ${st.size} 字节`));
++      return s.pipe(res);
++    }
+     // 整片刷机包分发(0815 加,配 tools/flash.py)。为什么需要它:板子的 OTA 通道**只写 app 分区**(0x20000),
+     // bootloader(0x0)/分区表(0x8000)/assets(0x800000) 一个都够不着——想换成微雪官方出厂固件(Brookesia,
+     // 整包烧 0x0)、或把唤醒词模型刷进 assets,都只能走串口 esptool。
+@@ -156,7 +196,7 @@ class BoardServer extends EventEmitter {
+     // ⚠️ 页面必须 no-store:CF 会把 no-cache 改写成 max-age=14400,改完四小时看不到新版(踩过)。
+     if (url === '/admin' || url === '/admin/state' || url === '/admin/apply'
+         || url === '/admin/sessions' || url === '/admin/session' || url === '/admin/wake'
+-        || url === '/admin/face') {
++        || url === '/admin/face' || url === '/admin/device') {
+       const aq = new URLSearchParams((req.url || '').split('?')[1] || '');
+       if ((req.headers['x-token'] || aq.get('t') || '') !== this.token) { res.writeHead(403); return res.end('403'); }
+       if (!this.admin) { res.writeHead(503); return res.end('控制台未挂载'); }
+@@ -221,6 +261,22 @@ class BoardServer extends EventEmitter {
+         });
+         return;
+       }
++      if (url === '/admin/device') {
++        const done = (code, obj) => {
++          res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
++          res.end(JSON.stringify(obj));
++        };
++        if (!this.admin.device) return done(503, { error: '这版网关不支持设备控制' });
++        let devBody = '';
++        req.on('data', (d) => { if (devBody.length < 4096) devBody += d; });
++        req.on('end', async () => {
++          let p = null;
++          try { p = JSON.parse(devBody || '{}'); } catch (e) { return done(400, { error: 'bad json' }); }
++          try { done(200, await this.admin.device(p)); }
++          catch (e) { done(200, { ok: false, error: e.message }); }
++        });
++        return;
++      }
+       // POST /admin/apply —— 变量名避开上面 /devlog 用的 b(块级作用域虽然隔开了,
+       // 但 0815 那次 TDZ 就是同名变量咬的,不给自己留这种机会)
+       let adminBody = '';
+@@ -328,7 +384,16 @@ class BoardServer extends EventEmitter {
+         const h = info.req.headers;
+         const okToken = h.authorization === 'Bearer ' + this.token;
+         const okDev = this._okDevice(h['device-id']);
+-        if (okToken && okDev) return cb(true);
++        if (okToken && okDev) {
++          if (this.enabled === false) {
++            if (!this._gateRejectLogAt || Date.now() - this._gateRejectLogAt > 30000) {
++              this._gateRejectLogAt = Date.now();
++              this.emit('log', '语音板开关为关：拒绝板子连接');
++            }
++            return cb(false, 503, 'Voice board off');
++          }
++          return cb(true);
++        }
+         this.emit('log', `拒绝板子连接 device=${h['device-id'] || ''} token=${okToken ? 'ok' : 'bad'}`);
+         cb(false, 401, 'Unauthorized');
+       },
+@@ -337,6 +402,10 @@ class BoardServer extends EventEmitter {
+     this.wss.on('connection', (ws, req) => {
+       ws._dev = req.headers['device-id'] || '?';
+       ws.isAlive = true;
++      if (this.enabled === false) {
++        try { ws.close(4001, 'voice board off'); } catch (e) {}
++        return;
++      }
+       // pong 往返时间 = 板子到 VPS 的真实网络质量。WiFi 一差它就飙,是"说话卡"最直接的先行指标。
+       // 只在异常时出声(>1.5s 或比历史最好值差一个量级),平时不刷屏。
+       ws.on('pong', () => {
+diff --git a/config.example.json b/config.example.json
+index e7b96f2..5c50879 100644
+--- a/config.example.json
++++ b/config.example.json
+@@ -43,6 +43,10 @@
+   "model": "",
+   "voiceMode": "always",
+ 
++  "_5b_后端选择": "backend 默认 telos(原教程)。填 dsh 时改用本机 DSH 桥 dsh-client.js：dshSessionId 填要接的 DSH 会话(如角色A本机)；token 从 DSH_VOICE_BRIDGE_TOKEN_FILE 或默认 /root/workspace/tools/dsh-voice-bridge/.token 读。",
++  "backend": "telos",
++  "dshSessionId": "",
++
+   "_6_时区与固件": "tzOffsetMin 是下发给板子的时区偏移(分钟),480=北京。firmwareDir 是 ota-switch.sh 找固件的目录。",
+   "tzOffsetMin": 480,
+   "firmwareDir": "./board/firmware",
+diff --git a/core/turn.js b/core/turn.js
+index bc11217..c823f12 100644
+--- a/core/turn.js
++++ b/core/turn.js
+@@ -117,7 +117,11 @@ class Orchestrator extends EventEmitter {
+   // 标识行**自解释**(写清是什么、谁报的),所以人格文件一个字都不用改。
+   // 铁律:用户的话原样放第二行 —— 绝不把系统信息塞进她自己的句子里。
+   _boardMsg(text, events) {
+-    const segs = ['系统·板子', boardClock(this.tz), ...(events || [])];
++    const remoteHint =
++      typeof this.opts.remoteHint === 'function'
++        ? String(this.opts.remoteHint() || '').trim()
++        : '';
++    const segs = ['系统·板子', boardClock(this.tz), ...(remoteHint ? [remoteHint] : []), ...(events || [])];
+     const head = segs.join('｜') + (events && events.length ? '（非用户发言，板子自报）' : '（非用户发言）');
+     return text ? head + '\n' + text : head;
+   }
+@@ -220,9 +224,34 @@ class Orchestrator extends EventEmitter {
+     const events = this.pendingEvents;
+     this.pendingEvents = [];
+     const payload = this._boardMsg(text, events);
++    const cur = this.cur = { aborted: false, timedOut: false, chunker: new SentenceChunker(), chain: Promise.resolve(), jobs: [], speakSec: 0, tFirstAudio: 0, nSent: 0 };
++    // 角色路由:每轮开头问一次"现在跟谁说、用谁的声音"。
++    // 普通话题/未绑定：不发给任何角色，也不默认角色A；blocked 交给外层收板。
++    let targetSession = this.sessionId;
++    let routed = false;
++    let resolvedRoute = null;
++    if (typeof this.opts.resolveRoute === 'function') {
++      let route = null;
++      try {
++        route = await this.opts.resolveRoute();
++      } catch (e) {
++        this.emit('log', '角色路由失败: ' + e.message);
++        route = { blocked: true, reason: '角色路由失败' };
++      }
++      if (route && route.blocked) {
++        if (this.cur === cur) this.cur = null;
++        this.pendingText = null;
++        this.pendingWake = null;
++        this.emit('log', '不接这一句: ' + (route.reason || '当前对话没有绑定角色'));
++        this._setState(ST.IDLE);
++        this.emit('blocked', route);
++        return;
++      }
++      resolvedRoute = route;
++      if (route && route.sessionId) { targetSession = route.sessionId; routed = true; }
++    }
+     this.emit('log', '发给模型:' + JSON.stringify(payload));
+     this._setState(ST.THINK);
+-    const cur = this.cur = { aborted: false, timedOut: false, chunker: new SentenceChunker(), chain: Promise.resolve(), jobs: [], speakSec: 0, tFirstAudio: 0, nSent: 0 };
+     const onStart = () => { if (this.cur === cur) { this._face('think'); this.emit('thinking_cue'); } };
+     const onDelta = (s) => {
+       if (this.cur !== cur || this.voiceMode !== 'always') return;
+@@ -236,8 +265,8 @@ class Orchestrator extends EventEmitter {
+       if (this.cur === cur && this.state === ST.THINK) { cur.aborted = true; cur.timedOut = true; this._fail(cur, FILLERS.slow); }
+     }, this.opts.thinkTimeoutMs);
+     try {
+-      const r = await this.telos.say(payload, this.sessionId);
+-      if (!this.sessionId && r.sessionId) { this.sessionId = r.sessionId; this.emit('session', r.sessionId); }
++      const r = await this.telos.say(payload, targetSession);
++      if (!this.sessionId && r.sessionId && !routed) { this.sessionId = r.sessionId; this.emit('session', r.sessionId); }
+       if (this.cur === cur && this.voiceMode === 'always') {
+         // 收尾前把还压在 headBuf 里的开头残留放出来 —— 否则很短的回复(或以 '[' 开头
+         // 但不是 face 标记的回复)会被那点缓冲整个吞掉,一个字都念不出来。
+@@ -266,6 +295,13 @@ class Orchestrator extends EventEmitter {
+       clearTimeout(thinkTimer);
+       this.telos.removeListener('delta', onDelta);
+       this.telos.removeListener('turn_start', onStart);
++      if (typeof this.opts.onTurnEnd === 'function') {
++        try {
++          this.opts.onTurnEnd(resolvedRoute);
++        } catch (e) {
++          this.emit('log', '回合收尾钩子失败: ' + e.message);
++        }
++      }
+     }
+   }
+ 
+diff --git a/harness.js b/harness.js
+index 19455ef..bd69f8d 100644
+--- a/harness.js
++++ b/harness.js
+@@ -9,6 +9,7 @@ const fs = require('fs');
+ const path = require('path');
+ const readline = require('readline');
+ const TelosClient = require('./telos-client');
++const DshClient = require('./dsh-client');
+ const { QwenTTS, SentenceChunker, writeWav } = require('./tts');
+ 
+ const STATE_PATH = path.join(__dirname, 'state.json');
+@@ -22,7 +23,9 @@ const ttsOut = argOf('--tts');
+ const state = loadState();
+ if (argOf('--sid')) { state.sessionId = argOf('--sid'); saveState(state); }
+ 
+-const client = new TelosClient();
++const client = process.env.VOICE_BACKEND === 'dsh'
++  ? new DshClient({ sessionId: state.sessionId || process.env.DSH_VOICE_SESSION_ID || '' })
++  : new TelosClient();
+ client.on('log', (s) => console.error('[log]', s));
+ client.on('mood', (m) => {
+   if (m.sessionId === state.sessionId && m.mood && m.mood.label) console.error(`[mood] ${m.mood.label}${m.mood.note ? ' · ' + m.mood.note : ''}`);
+diff --git a/index.js b/index.js
+index 0d0f115..43f8234 100644
+--- a/index.js
++++ b/index.js
+@@ -4,7 +4,12 @@ const fs = require('fs');
+ const path = require('path');
+ const crypto = require('crypto');
+ const TelosClient = require('./telos-client');
++const DshClient = require('./dsh-client');
+ const { QwenTTS } = require('./tts');
++const { RoleTTS } = require('./role-tts');
++const { RoleRouter } = require('./role-router');
++const Remote = require('./remote-control');
++const { faceSlot } = require('./face-map');
+ const { AsrStream } = require('./asr');
+ const { VolcAsrStream } = require('./asr-volc');
+ const { Orchestrator, FILLERS } = require('./core/turn');
+@@ -29,6 +34,17 @@ if (!cfg.boardToken) {
+ }
+ TZ_MIN = Number(cfg.tzOffsetMin ?? 480);   // 配置里能改;同一个值也下发给板子(board/server.js)
+ 
++// 2.16 随身板的独立开关(和 StackChan「机器人接管」无关)。App 插件写这个文件，
++// 这里读；关掉时真正断开板子并拒绝重连，不只是忽略语音——不然板子还在收音。
++const BOARD_CONTROL_PATH = path.join(__dirname, 'board_control.json');
++let boardEnabled = true;
++function readBoardSwitch() {
++  try {
++    const j = JSON.parse(fs.readFileSync(BOARD_CONTROL_PATH, 'utf8'));
++    return !j || j.enabled !== false;
++  } catch (e) { return true; }
++}
++
+ const STATE_PATH = path.join(__dirname, 'state.json');
+ let state = {};
+ try { state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')); } catch (e) {}
+@@ -42,25 +58,115 @@ const saveState = () => { // 原子写(mood.json 裸 writeFileSync 是我们自
+ // 不配 cfg.model 就**不带 model**,让 bridge 回落到本对话记住的 pref(server.js 的 `_pref.model`,
+ // 那段注释直接点名了本网关)——板子和手机端因此永远同一个模型,用户在 App 里给这个对话选什么,
+ // 板子就跟着走。配了 cfg.model 则钉死不动摇(留给"就要板子单独用某个模型"的场合)。
+-const telos = new TelosClient({ model: cfg.model || '' });
++const useDsh = cfg.backend === 'dsh' || process.env.VOICE_BACKEND === 'dsh';
++const telos = useDsh
++  ? new DshClient({
++      sessionId: cfg.dshSessionId || state.sessionId || process.env.DSH_VOICE_SESSION_ID || '',
++      baseUrl: cfg.dshBridgeBaseUrl || process.env.DSH_VOICE_BRIDGE_URL || 'http://127.0.0.1:3080',
++      tokenFile:
++        cfg.dshBridgeTokenFile ||
++        process.env.DSH_VOICE_BRIDGE_TOKEN_FILE ||
++        '/root/workspace/tools/dsh-voice-bridge/.token',
++      routePrefix: cfg.dshBridgePrefix || process.env.DSH_VOICE_BRIDGE_PREFIX || 'dsh-voice-bridge-example',
++    })
++  : new TelosClient({ model: cfg.model || '' });
+ // voice/dashscopeEnvFile 都在 config.json 里(见 config.example.json)——音色 id 跟账号绑,
+ // key 按量计费,两个都不该躺在代码里。不配 voice 就用官方公开音色,能出声但不是她的声音。
+ // TTS 供应商按 cfg.ttsProvider 挑:'volc'=火山豆包(0822 起,她的嗓子在那边重新复刻了
+ // 一个新音色,用户试听拍板"比千问好");其它=阿里 Qwen 复刻(原嗓子,回退用)。
+ // 两家接口(synth/onRetry)完全对齐,火山起不来(凭证/音色没配)就落回 Qwen —— 她不能没声音。
+-let tts;
++let legacyTTS;
+ if (cfg.ttsProvider === 'volc') {
+-  try { tts = new (require('./tts-volc').VolcTTS)({ voice: cfg.volcVoice, envPath: cfg.volcEnvFile }); }
++  try { legacyTTS = new (require('./tts-volc').VolcTTS)({ voice: cfg.volcVoice, envPath: cfg.volcEnvFile }); }
+   catch (e) { console.error('[tts] 火山不可用(' + e.message + '),回落千问'); }
+ }
+-if (!tts) tts = new QwenTTS({ voice: cfg.voice, envPath: cfg.dashscopeEnvFile });
++if (!legacyTTS) legacyTTS = new QwenTTS({ voice: cfg.voice, envPath: cfg.dashscopeEnvFile });
++const LEGACY_VOICE_LABEL = (cfg.ttsProvider === 'volc'
++  ? 'volc:' + (cfg.volcVoice || '')
++  : 'qwen:' + (cfg.voice || '') + ':' + (cfg.ttsModel || ''));
++// 角色路由(v1,2.16 随身板):每轮按当前 App 对话切会话和嗓子。
++// 没启用/某家凭证坏了 → 继续用上面的旧 tts,别让板子突然没声音。
++let tts = legacyTTS;
++let roleTTS = null;
++let router = null;
++const routeList = Object.entries((cfg.roleRouting && cfg.roleRouting.routes) || {})
++  .map(([workspace, route]) => ({ ...route, workspace }));
++if (useDsh && cfg.roleRouting && cfg.roleRouting.enabled !== false
++    && routeList.length && typeof telos.listSessions === 'function') {
++  router = new RoleRouter({ cfg, client: telos, log });
++  roleTTS = new RoleTTS({ routes: routeList, fallbackTTS: legacyTTS, fallbackLabel: LEGACY_VOICE_LABEL, log });
++  roleTTS.setActive(null); // 不再默认角色A；只有当前 App 对话能匹配到角色时才激活
++  tts = roleTTS;
++}
+ // DashScope 瞬时限流(429)时 tts.js 会自己退避重试。这里只是让它现形 ——
+ // 0816 一晚上撞了 15 次、每次都是整句没声音,而日志里只有一行「tts 失败」,
+ // 看着像板子坏了。重试成功就不该再有人怀疑硬件。
+ tts.onRetry = (n, msg) => log(`[tts] 被限流,第 ${n} 次退避重试 — ${String(msg).slice(0, 80)}`);
+ // tz:板子报给模型的时间用哪个时区。服务器本身是 UTC 且铁律不许改系统时区,所以板子这边
+ // 自己带 —— 缺省 Asia/Shanghai(用户和板子都在这儿),搬家或出门带着它时改 config 即可。
+-const orch = new Orchestrator({ telos, tts, opts: { sessionId: state.sessionId || '', voiceMode: cfg.voiceMode, tz: cfg.tz } });
++const orchOpts = { sessionId: state.sessionId || '', voiceMode: cfg.voiceMode, tz: cfg.tz };
++let remoteTurnLease = null;
++const remoteRouteTurnIds = new WeakMap();
++function clearRemoteTurnLease(reason = 'turn-end', turnId = null) {
++  if (!remoteTurnLease) return;
++  if (turnId && remoteTurnLease.turnId !== turnId) return;
++  const lease = remoteTurnLease;
++  remoteTurnLease = null;
++  try { Remote.clearLease(reason); } catch (e) {}
++  log(`[remote] 收回 2.16 遥控许可（${reason}，${lease.role || '未绑定'} ${String(lease.sessionId || '').slice(0, 8)}…）`);
++}
++function beginRemoteTurnLease(route) {
++  let mode = { enabled: false };
++  try { mode = Remote.readMode(); } catch (e) { log('[remote] 读取遥控开关失败: ' + e.message); }
++  if (!mode.enabled || !mode.modeId) {
++    clearRemoteTurnLease('mode-off');
++    return null;
++  }
++  try {
++    const lease = Remote.startLease({ modeId: mode.modeId, sessionId: route.sessionId, role: route.role });
++    remoteTurnLease = lease;
++    remoteRouteTurnIds.set(route, lease.turnId);
++    log(`[remote] 发放 2.16 遥控许可：${route.role} · ${String(route.sessionId || '').slice(0, 8)}…（${Math.round((lease.expiresAt - lease.issuedAt) / 1000)}s）`);
++    return lease;
++  } catch (e) {
++    log('[remote] 发放遥控许可失败: ' + e.message);
++    clearRemoteTurnLease('lease-error');
++    return null;
++  }
++}
++orchOpts.remoteHint = () => {
++  try {
++    return Remote.remoteHint();
++  } catch (e) {
++    return '';
++  }
++};
++orchOpts.onTurnEnd = (route) => {
++  const turnId = route ? remoteRouteTurnIds.get(route) : null;
++  if (!turnId) return;
++  clearRemoteTurnLease('turn-end', turnId);
++};
++if (router && roleTTS) {
++  orchOpts.resolveRoute = async () => {
++    try {
++      const route = await router.resolve();
++      if (route) {
++        roleTTS.setActive(route.role);
++        beginRemoteTurnLease(route);
++        return route;
++      }
++      roleTTS.setActive(null);
++      clearRemoteTurnLease('no-role');
++      return { blocked: true, reason: '当前是普通话题，没有绑定角色' };
++    } catch (e) {
++      log('[route] 角色路由失败，不接这一句: ' + e.message);
++      roleTTS.setActive(null);
++      clearRemoteTurnLease('route-error');
++      return { blocked: true, reason: '角色路由失败' };
++    }
++  };
++}
++const orch = new Orchestrator({ telos, tts, opts: orchOpts });
+ const board = new BoardServer(cfg);
+ const codec = new Codec();
+ 
+@@ -93,7 +199,11 @@ let lastSpeakEnd = 0; // 最后一次停止播放的时刻(上行 VAD 的自听
+ // 别拿余量去换根本不存在的网络抖动。
+ let PREBUF = Number(cfg.prebufMs) || 700;
+ let _underrun = 0, _underrunMs = 0;  // 本轮欠载次数/总时长(卡顿的量化指标)
+-function stopSpeaking() {
++let _stopTimer = null;               // tts stop 要等板端缓冲播完再发,不能抢在音频前面
++const STOP_TAIL_MS = 800;            // 板端解码/大图表情切换会带来额外延迟,多留一点再回聆听
++function finishSpeaking() {
++  _stopTimer = null;
++  if (!speaking) return;
+   // 每轮播完报一次这轮听到的最大能量:没人插话那几轮 = AEC 残留水平(打断门槛的硬下限);
+   // 有插话那轮 = 用户插话实际多响。之前诊断在 speaking 期间直接 return,这段是瞎的。
+   if (_bargeSamples.length) {
+@@ -115,9 +225,30 @@ function stopSpeaking() {
+   clock = 0;
+   _framePos = 0; _frameSent = 0;
+   board.tts('stop'); speaking = false; lastSpeakEnd = Date.now();
++  // Q 版大图播报中换脸会卡住 2.16 的音频（实测：长回复停顿后恢复，短回复后半句直接没）。
++  // 固件收到 tts stop 后会进入 Listening 并把脸重置成官方 neutral；从这一刻起不再下发新脸，
++  // 等板子真正排空播放队列、发回 listen start 再补（见 onBoardListeningForFace）。
++  if (SAFE_Q_FACE) {
++    _face = 'neutral';
++    _faceWaitDrain = true;
++    if (_pendingFaceEmo) scheduleFaceFlushFallback();
++  }
+   // 帧号清了,但没放完的块还在 —— 交给 drain 按最短显示时间接着放完再收工
+   if (cues.length && !_drainTimer) _drainTimer = setTimeout(drainCues, Math.max(400, SUB_MIN_SHOW_MS));
+ }
++function stopSpeaking(immediate = false) {
++  if (!speaking) return;
++  if (_stopTimer) { clearTimeout(_stopTimer); _stopTimer = null; }
++  if (!immediate) {
++    // clock = 最后一帧的计划播完时刻。板端还压着最多 PREBUF 的音频,回合估算
++    // 提前到点时不能马上 tts stop,否则后半句会被板子直接切掉。
++    const remain = Math.max(0, clock - Date.now());
++    log(`[audio] tts stop 延后 ${Math.round(remain + STOP_TAIL_MS)}ms(板端余量 ${Math.round(remain)}ms)`);
++    _stopTimer = setTimeout(finishSpeaking, remain + STOP_TAIL_MS);
++    return;
++  }
++  finishSpeaking();
++}
+ // 字幕挂帧(0816):cues[i].at = 这句字幕该跟着第几帧出去。
+ // 两个计数器都只在回合结束/打断时归零 —— 中途清零会让还没发的 cue 错位。
+ const cues = [];
+@@ -171,6 +302,7 @@ function pump() {
+ // pcm 现在是**一句话里的一个分片**(turn.js 流式化后),不再是整句:
+ // 只有句尾那条(end=true)才 flush 补零封尾,中间分片留余量给下一片接上,免得每片都补零 = 咔哒声。
+ function enqueuePcm(pcm, sentence, end, faceTag) {
++  if (_stopTimer) { clearTimeout(_stopTimer); _stopTimer = null; }
+   if (!speaking) { speaking = true; board.tts('start'); resetCues(); }
+   // 🔴0816「配合不上语音」的真凶就在这一行原来的位置:字幕以前是**入队时**就发出去的,
+   // 可这批音频还得排在队列后面等前面的播完 —— 于是字幕永远跑在声音前面,
+@@ -182,23 +314,46 @@ function enqueuePcm(pcm, sentence, end, faceTag) {
+   pump();
+ }
+ orch.on('audio', (a) => enqueuePcm(a.pcm, a.sentence, a.end, a.face));
+-orch.on('audio_flush', () => { q.length = 0; clock = 0; resetCues(); if (speaking) stopSpeaking(); });
++orch.on('audio_flush', () => {
++  q.length = 0; clock = 0; resetCues();
++  if (SAFE_Q_FACE) {
++    _turnExpr = '';
++    _pendingFaceEmo = pinnedFace || FACE_EMO.idle;
++    log(`[face] 打断，停播后回到: ${_pendingFaceEmo}`);
++  }
++  if (speaking) stopSpeaking(true);
++});
+ // 板断连:清残留帧+作废识别会话(重连后旧积累别灌进对话)。
+ // **断在说话中途是有后果的**——队列里没播的音频全丢,板子那头声音戛然而止、屏幕回待命,
+ // 而回合还在 telos 那边跑完、落进历史。用户会看到"说着说着卡住然后回待命",所以这里必须报出来。
+ board.on('disconnect', () => {
++  clearRemoteTurnLease('board-disconnect');
+   if (speaking || q.length) {
+     log(`[board] ⚠️断在说话中途:丢弃未播音频 ${q.length} 帧(${(q.length * FRAME_MS / 1000).toFixed(1)}s)` +
+         `${orch.cur ? ',回合仍在跑' : ''}`);
+   }
+   q.length = 0; clock = 0; speaking = false; boardListening = false; preRoll.length = 0;
++  if (_stopTimer) { clearTimeout(_stopTimer); _stopTimer = null; }
++  clearFaceFallback();
++  if (SAFE_Q_FACE) { _face = ''; _faceWaitDrain = false; _turnExpr = ''; _pendingFaceEmo = ''; }
+   if (asr) { const old = asr; asr = null; try { old.finish(); } catch (e) {} }
+ });
+ orch.on('state', (s) => {
+   log('[orch] 状态:', s);
++  if (SAFE_Q_FACE && s === 'thinking') _turnExpr = '';
+   if (s === 'idle' && speaking && !q.length && !pumping) stopSpeaking();
+   if (s === 'idle') awakeAt = Date.now();   // 一轮说完才开始算静默,别让思考+播报的时间吃掉激活期
+-  if (s === 'idle') applyPinnedFace();      // 回合说完,脸回到钉住的那张(没钉就留在最后的表情,原行为)
++  if (s === 'idle') {
++    if (SAFE_Q_FACE) queueTurnFaceForAfterSpeech(); // 等播报排空再换，不在音频里抢解码
++    else applyPinnedFace();                       // 非 Q 版保持原行为
++  }
++});
++orch.on('blocked', (r) => {
++  const reason = (r && r.reason) || '当前对话没有绑定角色';
++  log('[route] 不接这一句: ' + reason);
++  // 普通话题不接话，也不默认角色A；把板子收回待命，别一直挂在聆听。
++  if (wake) sleepBack('普通话题不接');
++  else board.listenStop();
+ });
+ // 看门狗:speaking 悬空就强制收尾(0815 用户"又卡说话中")。
+ // stopSpeaking 原本只有两条路——pump 发完、或状态转 idle——而 _finishTurn 在**打断后会停在
+@@ -214,7 +369,7 @@ orch.on('state', (s) => {
+ setInterval(() => {
+   const drained = speaking && !pumping && !q.length;
+   if (!drained) return;
+-  if (!orch.cur) {
++  if (!orch.cur && !_stopTimer) {
+     log('[board] 看门狗:说话状态悬空,强制收尾');
+     stopSpeaking();
+   }
+@@ -263,18 +418,159 @@ const EMO_RULES = [
+   [/开心|高兴|太好了|真好/, 'happy'],
+ ];
+ // 当前板上显示的脸。状态机和句子规则共用它去重,免得同一张脸被反复下发。
++// 2.16 的 Q 版模式：21 个槽分成 3 组 x 7（见 face-map.js/qface-map.json），
++// 同一个逻辑情绪按当前角色换成该角色那组里的槽；没开 roleFaces 就保持官方 21 张。
++const ROLE_FACES_ENABLED = !!(cfg.roleFaces && cfg.roleFaces.enabled === true);
++function currentRoleName() {
++  // 有 roleTTS 时只认当前路由角色；没有角色就返回 null（普通话题不再默认角色A）。
++  if (roleTTS) return roleTTS.activeRole || null;
++  return (cfg.roleRouting && cfg.roleRouting.defaultRole) || '角色A';
++}
++function boardFaceName(emo) {
++  if (!ROLE_FACES_ENABLED) return emo;
++  const role = currentRoleName();
++  return role ? faceSlot(role, emo) : null;
++}
++// 2.16 的 Q 版是 480×360 大图。播报中换图会让板端解码/渲染抢资源，音频会短暂停一下；
++// 短回复来不及恢复，后半句就没了（2026-12-21 17:29 对照实测：22.4s 长回复中途切图 → 声音停顿后恢复）。
++// 安全时序：本轮情绪先记下，等板子播完、真正回到聆听（固件排空播放队列后才发 listen start）再换脸。
++// 代价是表情比声音晚一步出现；换来声音不再被换图卡断。非 Q 版（小图）仍保持原行为。
++const SAFE_Q_FACE = ROLE_FACES_ENABLED && !(cfg.roleFaces && cfg.roleFaces.safeTiming === false);
++const FACE_FLUSH_FALLBACK_MS = 2500;
+ let _face = '';
+-function setFace(emo) { if (emo && emo !== _face) { _face = emo; board.emotion(emo); } }
++let _turnExpr = '';         // 本轮模型/句子规则选的表情（逻辑名），播完才落
++let _pendingFaceEmo = '';   // 播报结束后要补的表情（逻辑名）
++let _faceWaitDrain = false; // tts stop 已发，等板子排空（listen start）再换
++let _faceFallbackTimer = null;
++
++function boardIsOnline() {
++  return !!(board.client && board.client.readyState === 1);
++}
++function canApplyFaceNow() {
++  return boardIsOnline() && !orch.cur && !speaking && !q.length && !pumping && !_stopTimer && !_faceWaitDrain;
++}
++function clearFaceFallback() {
++  if (_faceFallbackTimer) { clearTimeout(_faceFallbackTimer); _faceFallbackTimer = null; }
++}
++function setFace(emo) {
++  if (!emo) return;
++  const slot = boardFaceName(emo);
++  if (slot && slot !== _face) { _face = slot; board.emotion(slot); log(`[face] → ${slot}`); }
++}
++function flushPendingFace(why) {
++  if (!SAFE_Q_FACE || !_pendingFaceEmo) return false;
++  if (!canApplyFaceNow()) return false;
++  const emo = _pendingFaceEmo;
++  _pendingFaceEmo = '';
++  const slot = boardFaceName(emo);
++  if (slot && slot !== _face) {
++    _face = slot;
++    board.emotion(slot);
++    log(`[face] → ${slot}（${why || '回聆听后补换'}）`);
++  }
++  clearFaceFallback();
++  return true;
++}
++function scheduleFaceFlushFallback(ms = FACE_FLUSH_FALLBACK_MS) {
++  if (!SAFE_Q_FACE) return;
++  clearFaceFallback();
++  _faceFallbackTimer = setTimeout(() => {
++    _faceFallbackTimer = null;
++    if (!SAFE_Q_FACE) return;
++    // listen start 没来时（手动模式/板子异常）兜底；tts stop 已过至少 2.5 秒，通常已排空。
++    if (_faceWaitDrain) _faceWaitDrain = false;
++    if (!flushPendingFace('播完兜底')) {
++      if (_pendingFaceEmo && !orch.cur && !speaking) scheduleFaceFlushFallback(1500);
++    }
++  }, ms);
++  _faceFallbackTimer.unref?.();
++}
++function requestBaseFace(emo, why) {
++  if (!emo) return;
++  if (!SAFE_Q_FACE) { setFace(emo); return; }
++  _pendingFaceEmo = emo;
++  if (!canApplyFaceNow()) { scheduleFaceFlushFallback(); return; }
++  flushPendingFace(why || '底脸');
++}
++function queueTurnFaceForAfterSpeech() {
++  if (!SAFE_Q_FACE) return;
++  if (!currentRoleName()) { _turnExpr = ''; _pendingFaceEmo = ''; return; }
++  const target = pinnedFace || _turnExpr || FACE_EMO.idle;
++  const src = pinnedFace ? '钉住' : (_turnExpr ? '本轮' : '角色底脸');
++  _turnExpr = '';
++  _pendingFaceEmo = target;
++  log(`[face] 等播完再换: ${target}（${src}）`);
++  if (!canApplyFaceNow()) scheduleFaceFlushFallback();
++  else flushPendingFace('回合结束');
++}
++function onBoardListeningForFace() {
++  if (!SAFE_Q_FACE) return;
++  clearFaceFallback();
++  _faceWaitDrain = false;
++  _face = 'neutral'; // 固件进入 Listening/Idle 会把脸重置成官方 neutral 槽
++  if (speaking || orch.cur) return; // 还在说/还在回合里，等安全时机
++  // 优先补本轮情绪；没有就恢复钉住/角色底脸（非角色A角色的底脸不是官方 neutral，必须补）
++  _pendingFaceEmo = _pendingFaceEmo || pinnedFace || FACE_EMO.idle;
++  flushPendingFace('板子回聆听');
++}
+ // 持久表情(0822,她经 Telos 的 board_set_face 设):对话期间句子规则照常换脸,
+ // 回合收尾/板子重连时**回到这张脸**而不是留在最后一句的表情。空串=没钉,回归自然。
+ // 存 cfg 里跨网关重启也在;板子自己重启后靠 hello 重发找回。
+ let pinnedFace = cfg.pinnedFace || '';
+-function applyPinnedFace() { if (pinnedFace) { _face = pinnedFace; board.emotion(pinnedFace); } }
++function applyPinnedFace() {
++  if (!pinnedFace) return;
++  if (SAFE_Q_FACE) { requestBaseFace(pinnedFace, '钉住'); return; }
++  _face = ''; setFace(pinnedFace);
++}
++let _syncRoleBusy = false;
++async function syncDisplayRole(forceFace) {
++  if (!router || !roleTTS || orch.cur || _syncRoleBusy) return;
++  _syncRoleBusy = true;
++  try {
++    const route = await router.resolve();
++    if (orch.cur) return;
++    if (!route) {
++      if (roleTTS.activeRole !== null) {
++        roleTTS.setActive(null);
++        log('[face] 未绑定角色（当前普通话题），不再显示角色表情');
++      }
++      return;
++    }
++    if (roleTTS.activeRole !== route.role) {
++      roleTTS.setActive(route.role);
++      log(`[face] 角色切换 → ${route.role}`);
++      if (SAFE_Q_FACE) requestBaseFace(pinnedFace || FACE_EMO.idle, '角色切换');
++      else { _face = ''; setFace(pinnedFace || FACE_EMO.idle); }
++    } else if (forceFace) {
++      if (SAFE_Q_FACE) requestBaseFace(pinnedFace || FACE_EMO.idle, '对齐角色底脸');
++      else { _face = ''; setFace(pinnedFace || FACE_EMO.idle); }
++    }
++  } catch (e) {
++  } finally {
++    _syncRoleBusy = false;
++  }
++}
+ function faceBySentence(s) {
+   if (cfg.faceByText === false) return;
+-  for (const [re, emo] of EMO_RULES) if (re.test(s)) return setFace(emo);
++  for (const [re, emo] of EMO_RULES) {
++    if (re.test(s)) {
++      if (SAFE_Q_FACE) { _turnExpr = emo; return; }
++      return setFace(emo);
++    }
++  }
+ }
+-orch.on('face', (f) => setFace(FACE_EMO[f.state]));
++// Q 版表情是 480×360 大图，若每轮“待命→想→说→待命”都自动换图，板端会频繁
++// 解码/重绘，看起来一顿一顿的；安全时序下所有状态脸都不下发了（连 idle/listen 也不发），
++// 改由回合结束/板子回聆听时统一补，避免在音频里换图。
++const QUIET_STATE_FACES = new Set(['think', 'speak']);
++orch.on('face', (f) => {
++  if (SAFE_Q_FACE) {
++    if (f.state === 'confused') _turnExpr = 'confused';
++    return;
++  }
++  if (ROLE_FACES_ENABLED && QUIET_STATE_FACES.has(f.state)) return;
++  setFace(FACE_EMO[f.state]);
++});
+ // 模型自己点的脸(她在回复开头写 [face:xxx],turn.js 已剥掉不会念出来)。
+ // 白名单挡一道:板子只认 index.json 里那 21 个名字,模型写错或自造会让板端查不到图。
+ const VALID_FACES = new Set(['neutral', 'happy', 'laughing', 'funny', 'sad', 'angry', 'crying',
+@@ -283,6 +579,7 @@ const VALID_FACES = new Set(['neutral', 'happy', 'laughing', 'funny', 'sad', 'an
+ function modelFace(e) {
+   if (!VALID_FACES.has(e)) return log('[face] 模型点了个不存在的表情,忽略:', e);
+   log('[face] 模型自选:', e);
++  if (SAFE_Q_FACE) { _turnExpr = e; return; }
+   setFace(e);
+ }
+ orch.on('face_tag', modelFace);
+@@ -293,11 +590,15 @@ try { fs.mkdirSync(CACHE_DIR); } catch (e) {}
+ // 0822 血泪:缓存必须**跟着嗓子走**。换了 TTS(千问→豆包复刻)后正式回复是新嗓子,
+ // 思考音/填充语却还在放旧缓存 —— 用户一耳朵就听出"垫的语音没换"。
+ // 文件名掺进 供应商+音色 的指纹,换嗓子旧缓存自动作废,不靠人记得去清。
+-const VOICE_TAG = crypto.createHash('md5')
+-  .update((cfg.ttsProvider === 'volc' ? 'volc:' + (cfg.volcVoice || '') : 'qwen:' + (cfg.voice || '')))
++const LEGACY_VOICE_TAG = crypto.createHash('md5')
++  .update(cfg.ttsProvider === 'volc' ? 'volc:' + (cfg.volcVoice || '') : 'qwen:' + (cfg.voice || ''))
+   .digest('hex').slice(0, 8);
++// 缓存键必须跟着**这一轮实际用的嗓子**走；角色路由下每轮可能不同
++function voiceTag() {
++  return typeof tts.cacheTag === 'function' ? tts.cacheTag() : LEGACY_VOICE_TAG;
++}
+ async function phrasePcm(text, name) {
+-  const f = path.join(CACHE_DIR, VOICE_TAG + '-' + name);
++  const f = path.join(CACHE_DIR, voiceTag() + '-' + name);
+   try { return fs.readFileSync(f); } catch (e) {}
+   const r = await tts.synth(text);
+   fs.writeFileSync(f, r.pcm);
+@@ -778,7 +1079,11 @@ function startAsr(why, wakeWord) {
+     if (breakerTripped()) {
+       const mins = Math.ceil(breakerFreeInMs() / 60000);
+       log(`[breaker] 1h 窗超限(${spent.length}/${MAX_TURNS_PER_HOUR} 轮,$${breakerCost().toFixed(2)}/$${MAX_COST_PER_HOUR},${mins} 分钟后松开),这句不进对话:`, t);
+-      board.emotion('confused');
++      if (SAFE_Q_FACE) {
++        _turnExpr = '';
++        _pendingFaceEmo = 'confused';
++        scheduleFaceFlushFallback();
++      } else setFace('confused');
+       // 念一遍就够(5 分钟冷却),但**每次**都要把屏收回待命 —— 原先只在第一次给反馈,
+       // 之后一律静默丢弃,屏上那句"聆听中"就一直亮着,看起来完全是链路坏了
+       // (用户 0816:「卡聆听中,能识别到语音但是发不出去」—— 其实识别一路正常,是这儿把话吃了)。
+@@ -800,6 +1105,7 @@ board.on('hello', (m) => {
+   // 老固件(v2.4.12 及以前)不认这条,当未知消息忽略 —— 那种情况下退回原来的板端唤醒词流程,无害。
+   if (wake) { board.listenPassive(); log('[wake] 已请板子常驻聆听(屏上仍显示待命)'); }
+   applyPinnedFace();   // 板子重启/重连后把钉住的表情找回来 —— 表情只活在板子内存里,断电就没
++  setTimeout(() => { refreshDeviceStatus(); }, 800);
+ });
+ board.on('listen', (m) => {
+   log('[board] listen:', JSON.stringify(m));
+@@ -823,6 +1129,7 @@ board.on('listen', (m) => {
+     // 什么时候起识别改由 KWS 说了算(见 board.on('audio') 里那段)。
+     if (wake) log('[wake] 板子进入聆听态(常驻),等唤醒词');
+     else startAsr('板子唤醒');
++    onBoardListeningForFace();
+   }
+   else if (m.state === 'stop') { boardListening = false; if (asr) asr.finish(); } // manual 模式仍支持
+ });
+@@ -975,9 +1282,21 @@ setInterval(() => {
+   log(`[audio] 空闲收音 近10s=${d}帧 峰值RMS=${peak.toFixed(0)}(门槛${VAD_RMS}) vadHits=${vadHits}${cool ? ' 冷却剩' + cool + 'ms' : ''}`);
+ }, 10000).unref?.();
+ 
+-board.on('abort', () => { log('[board] 打断'); orch.onAbort(); });
++board.on('abort', () => {
++  log('[board] 打断');
++  clearRemoteTurnLease('board-abort');
++  orch.onAbort();
++});
+ board.on('connect', () => {
+-  _face = ''; setFace(FACE_EMO.idle);   // 重连后板端脸已重置,去重记录也要清
++  clearFaceFallback();
++  if (SAFE_Q_FACE) {
++    // 重连后板端脸已重置；先把这一轮/上一次的临时目标清掉，等板子进聆听后再按角色补底脸。
++    _face = ''; _turnExpr = ''; _pendingFaceEmo = ''; _faceWaitDrain = false;
++    requestBaseFace(pinnedFace || FACE_EMO.idle, '重连');
++  } else {
++    _face = ''; setFace(FACE_EMO.idle);   // 重连后板端脸已重置,去重记录也要清
++  }
++  if (router) syncDisplayRole(true);     // 当前 App 在哪个角色，就把板子切到那个角色的 Q 版
+   subtitleCtl = null;                    // 可能换了块板/刷了固件,能力重新问
+   // 字幕节奏跟着下去 —— 板子刚重刷过固件的话 NVS 是默认值,不补这一下控制台里的数就是假的。
+   setTimeout(() => pushSubtitleCfg('板子上线'), 1500);
+@@ -987,18 +1306,61 @@ board.on('connect', () => {
+ // 只读快照 + 一个 apply。BoardServer 只管 HTTP 和鉴权,业务全留在这边,
+ // 免得配置逻辑散进协议层(那样以后两处都得改)。
+ const recent = [];   // 最近若干轮的耗时/花费,控制台用来看"慢在哪"
++let deviceStatus = null;
++let deviceStatusAt = 0;
++let deviceStatusError = '';
++let _deviceStatusBusy = false;
++async function refreshDeviceStatus() {
++  if (!board.client || _deviceStatusBusy) return;
++  _deviceStatusBusy = true;
++  try {
++    const r = await board.mcpRequest('self.get_device_status', {}, 4000);
++    if (!r) throw new Error('板子没回应');
++    if (r.error) throw new Error(r.error.message || 'MCP 错误');
++    if (r.result && r.result.isError) throw new Error('设备状态读取失败');
++    const content = Array.isArray(r.result?.content) ? r.result.content : [];
++    const text = content.find((c) => c && c.type === 'text' && typeof c.text === 'string')?.text;
++    if (!text) throw new Error('设备状态为空');
++    deviceStatus = JSON.parse(text);
++    deviceStatusAt = Date.now();
++    deviceStatusError = '';
++  } catch (e) {
++    deviceStatusError = String(e?.message || e);
++  } finally {
++    _deviceStatusBusy = false;
++  }
++}
+ orch.on('reply', (r) => {
+   recent.push({ at: Date.now(), cost: +(r.cost || 0), firstDelta: r.timings && r.timings.firstDelta, text: (r.text || '').slice(0, 40) });
+   if (recent.length > 12) recent.shift();
+ });
+ function adminState() {
+   const hourCost = spent.reduce((a, b) => a + b.cost, 0);
++  let remoteState = {
++    enabled: false,
++    photoAllowed: false,
++    leaseActive: false,
++    leaseRole: null,
++    leaseSessionId: null,
++  };
++  try {
++    const mode = Remote.readMode();
++    const lease = Remote.readLease();
++    remoteState = {
++      enabled: mode.enabled,
++      photoAllowed: mode.enabled ? mode.photoAllowed === true : false,
++      leaseActive: Remote.leaseIsActive({ mode, lease }),
++      leaseRole: lease.role || null,
++      leaseSessionId: lease.sessionId || null,
++    };
++  } catch (e) {}
+   return {
+     now: Date.now(),
+     // 她叫什么名字(config.json 的 persona)。控制台的标题和几处提示语用它 —— 名字属于配置,
+     // 不该焊在页面里:换个人设、或者别人拿这套代码去养自己的,改一行 config 就行。
+     persona: cfg.persona || '',
+     board: {
++      enabled: board.enabled !== false,
+       online: !!(board.client && board.client.readyState === 1),
+       listening: boardListening, speaking, orch: orch.state || 'idle',
+       // 姿态是"最近一次上报"不是实时读数:板子只在变化时报。at=那次变化的时刻。
+@@ -1007,6 +1369,12 @@ function adminState() {
+       face: pinnedFace || '',
+     },
+     session: state.sessionId || '',
++    route: router ? router.current : null,
++    voiceRole: roleTTS ? roleTTS.activeRole : null,
++    remote: remoteState,
++    roleFaces: ROLE_FACES_ENABLED,
++    device: deviceStatus ? { ...deviceStatus, at: deviceStatusAt } : null,
++    deviceError: deviceStatusError || null,
+     audio: { idlePeak: Math.round(_rmsPeak), bargePeak: Math.round(_bargePeak), vadHits, bargeHits, frames: astat.frames },
+     hour: {
+       turns: spent.length, cost: +hourCost.toFixed(4),
+@@ -1035,6 +1403,29 @@ board.admin = {
+     log(`[face] ${pinnedFace ? `钉住表情:${pinnedFace}` : '解除钉住'}`);
+     return { face: pinnedFace };
+   },
++  device: async (patch) => {
++    const p = patch && typeof patch === 'object' ? patch : {};
++    const result = {};
++    if (p.volume !== undefined) {
++      const raw = Number(p.volume);
++      if (!Number.isFinite(raw)) throw new Error('音量需要是数字');
++      const volume = Math.max(0, Math.min(100, Math.round(raw)));
++      const r = await board.mcpRequest('self.audio_speaker.set_volume', { volume }, 5000);
++      if (!r || r.error || r.result?.isError) throw new Error('音量设置失败（板子不在线或没回应）');
++      result.volume = volume;
++    }
++    if (p.brightness !== undefined) {
++      const raw = Number(p.brightness);
++      if (!Number.isFinite(raw)) throw new Error('亮度需要是数字');
++      const brightness = Math.max(0, Math.min(100, Math.round(raw)));
++      const r = await board.mcpRequest('self.screen.set_brightness', { brightness }, 5000);
++      if (!r || r.error || r.result?.isError) throw new Error('亮度设置失败（板子不在线或没回应）');
++      result.brightness = brightness;
++    }
++    if (!Object.keys(result).length) throw new Error('没有要设置的项目');
++    await refreshDeviceStatus();
++    return { ok: true, ...result, device: deviceStatus };
++  },
+   wake: {
+     read: () => ({ ...wakeIo().read(), running: !!wake }),
+     preview: (text) => wakeIo().preview(text),
+@@ -1062,6 +1453,30 @@ board.admin = {
+ };
+ 
+ // ---- 起 ----
++if (router) setInterval(() => { syncDisplayRole(false); }, 2000).unref?.();
++setInterval(() => { if (board.client) refreshDeviceStatus(); }, 5000).unref?.();
++boardEnabled = readBoardSwitch();
++board.setEnabled(boardEnabled);
++if (!boardEnabled) log('[board] 2.16 当前为关闭（board_control.json enabled=false）');
++setInterval(() => {
++  const next = readBoardSwitch();
++  if (next === boardEnabled) return;
++  boardEnabled = next;
++  log(`[board] 2.16 开关 → ${next ? '开' : '关'}`);
++  if (!next) {
++    if (orch.cur) { try { orch.onAbort(); } catch (e) {} }
++    clearRemoteTurnLease('board-off');
++    if (asr) { const old = asr; asr = null; try { old.finish(); } catch (e) {} }
++    q.length = 0; clock = 0; speaking = false; boardListening = false; preRoll.length = 0;
++  }
++  board.setEnabled(next);
++}, 1000).unref?.();
++try {
++  const stale = Remote.readLease();
++  if (stale.enabled) log('[remote] 清除上次残留的 2.16 遥控许可');
++  Remote.clearLease('gateway-start');
++} catch (e) { log('[remote] 启动时清理遥控许可失败: ' + e.message); }
+ telos.connect();
+ board.start();
+ log(`网关就绪:附着对话=${state.sessionId || '(首句新建)'} 语音模式=${cfg.voiceMode}`);
++if (router) log(`角色路由:开（默认 ${cfg.roleRouting.defaultRole || '角色A'}；当前对话在角色工作区时跟随）`);
+diff --git a/tts.js b/tts.js
+index 69064a6..ce14c2f 100644
+--- a/tts.js
++++ b/tts.js
+@@ -10,7 +10,9 @@ const https = require('https');
+ 
+ const URL_HOST = 'dashscope.aliyuncs.com';
+ const URL_PATH = '/api/v1/services/aigc/multimodal-generation/generation';
+-const MODEL = 'qwen3-tts-vc-2026-01-22';
++// qwen3-tts-flash is the model available to this Bailian workspace; the
++// tutorial's older qwen3-tts-vc snapshot returns "Model not exist" here.
++const MODEL = 'qwen3-tts-flash';
+ // 音色 id 在 config.json 的 `voice` 里配。复刻音色是**跟账号绑的**,写死在代码里对别人没用;
+ // 不配就退到官方公开音色,能出声、只是不是她的声音。
+ const VOICE = 'Cherry';
+@@ -24,6 +26,10 @@ function cfgVal(key) {
+   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'))[key] || ''; }
+   catch (e) { return ''; }
+ }
++function apiHost() {
++  const custom = String(process.env.DASHSCOPE_HOST || cfgVal('dashscopeHost') || '').trim();
++  return custom || URL_HOST;
++}
+ function loadKey(envPath) {
+   if (process.env.DASHSCOPE_API_KEY) return process.env.DASHSCOPE_API_KEY.trim();
+   const p = envPath || process.env.DASHSCOPE_ENV_FILE || cfgVal('dashscopeEnvFile');
+@@ -92,7 +98,7 @@ class QwenTTS {
+   constructor(opts = {}) {
+     this.key = opts.key || loadKey(opts.envPath);
+     this.voice = opts.voice || cfgVal('voice') || VOICE;   // 没配就退到官方公开音色,能出声
+-    this.model = opts.model || MODEL;
++    this.model = opts.model || cfgVal('ttsModel') || MODEL;
+   }
+   // 0816:DashScope 会瞬时限流(`Throttling.RateQuota`,HTTP 429) —— 一晚上撞了 15 次,
+   // 表现是用户说完话**她那边一声不吭**(以为板子坏了,其实是这一句没合成出来)。
+@@ -124,7 +130,7 @@ class QwenTTS {
+       let sseBuf = '';
+       let headerStripped = false;
+       const req = https.request({
+-        host: URL_HOST, path: URL_PATH, method: 'POST',
++        host: apiHost(), path: URL_PATH, method: 'POST',
+         headers: {
+           Authorization: 'Bearer ' + this.key,
+           'Content-Type': 'application/json',

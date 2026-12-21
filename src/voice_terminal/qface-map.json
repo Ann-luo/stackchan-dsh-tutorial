@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "width": 320,
+  "height": 240,
+  "categories": ["idle", "happy", "thinking", "sad", "angry", "shy", "surprised"],
+  "roles": [
+    {
+      "role": "角色A",
+      "sourceDir": "/workspace/qfaces/role-a",
+      "slots": {
+        "idle": { "name": "neutral", "file": "base.png" },
+        "happy": { "name": "happy", "file": "happy.png" },
+        "thinking": { "name": "thinking", "file": "thinking.png" },
+        "sad": { "name": "sad", "file": "sad.png" },
+        "angry": { "name": "angry", "file": "extra4.png" },
+        "shy": { "name": "embarrassed", "file": "shy.png" },
+        "surprised": { "name": "surprised", "file": "surprised.png" }
+      }
+    },
+    {
+      "role": "角色B",
+      "sourceDir": "/workspace/qfaces/role-b",
+      "slots": {
+        "idle": { "name": "relaxed", "file": "base.png" },
+        "happy": { "name": "laughing", "file": "happy.png" },
+        "thinking": { "name": "winking", "file": "thinking.png" },
+        "sad": { "name": "crying", "file": "sad.png" },
+        "angry": { "name": "funny", "file": "extra4.png" },
+        "shy": { "name": "kissy", "file": "shy.png" },
+        "surprised": { "name": "shocked", "file": "surprised.png" }
+      }
+    },
+    {
+      "role": "角色C",
+      "sourceDir": "/workspace/qfaces/role-c",
+      "slots": {
+        "idle": { "name": "cool", "file": "base.png" },
+        "happy": { "name": "silly", "file": "happy.png" },
+        "thinking": { "name": "confused", "file": "thinking.png" },
+        "sad": { "name": "sleepy", "file": "sad.png" },
+        "angry": { "name": "loving", "file": "extra4.png" },
+        "shy": { "name": "delicious", "file": "shy.png" },
+        "surprised": { "name": "confident", "file": "surprised.png" }
+      }
+    }
+  ]
+}

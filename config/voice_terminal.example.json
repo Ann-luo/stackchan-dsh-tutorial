@@ -1,0 +1,79 @@
+{
+  "_readme": "复制成 voice-terminal/config.json 后再改。程序不读以 _ 开头的键。所有 <...> / REPLACE_ME 都是占位符，不要把真实 token、Key、会话 ID 或内网地址提交到仓库。",
+  "bindHost": "0.0.0.0",
+  "boardPort": 8791,
+  "boardToken": "REPLACE_WITH_A_LONG_RANDOM_TOKEN",
+  "deviceAllow": [],
+  "publicWsUrl": "ws://<HOST_IP>:8791/",
+  "publicHttpUrl": "http://<HOST_IP>:8791/",
+  "dashscopeEnvFile": "/root/workspace/tools/voice-terminal/secrets/dashscope.env",
+  "voice": "Cherry",
+  "asrProvider": "",
+  "asrModel": "",
+  "asrVocabularyId": "",
+  "ttsProvider": "",
+  "volcVoice": "",
+  "volcEnvFile": "/etc/volc.env",
+  "persona": "角色A",
+  "nameFix": {},
+  "homophone": {},
+  "wakeOn": false,
+  "wakeWord": {
+    "dir": "/opt/kws-model",
+    "model": "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01",
+    "ckpt": "epoch-12-avg-2-chunk-16-left-64",
+    "keywords": "keywords.txt",
+    "boost": 4,
+    "threshold": 0.05
+  },
+  "model": "",
+  "voiceMode": "always",
+  "backend": "dsh",
+  "dshSessionId": "REPLACE_WITH_DSH_SESSION_ID",
+  "dshBridgePrefix": "dsh-voice-bridge-example",
+  "dshBridgeBaseUrl": "http://127.0.0.1:3080",
+  "dshBridgeTokenFile": "/root/workspace/tools/dsh-voice-bridge/.token",
+  "tzOffsetMin": 480,
+  "firmwareDir": "./board/firmware",
+  "maxCostPerHour": 12,
+  "maxTurnsPerHour": 80,
+  "pinnedFace": "",
+  "dashscopeHost": "",
+  "ttsModel": "qwen3-tts-flash",
+  "roleRouting": {
+    "enabled": true,
+    "voiceStateFile": "/root/workspace/tools/stackchan-mcp/voice_state.json",
+    "defaultRole": "角色A",
+    "routes": {
+      "/workspace/role-a": {
+        "role": "角色A",
+        "provider": "moss",
+        "model": "moss-tts-2.0-flash-preview",
+        "voice": "REPLACE_WITH_YOUR_MOSS_VOICE_ID",
+        "envFile": "/root/workspace/tools/voice-terminal/secrets/mosi.env",
+        "sessionId": "REPLACE_ME_SESSION_A"
+      },
+      "/workspace/role-b": {
+        "role": "角色B",
+        "provider": "minimax",
+        "model": "speech-2.8-turbo",
+        "voice": "Chinese (Mandarin)_Reliable_Executive",
+        "envFile": "/root/workspace/tools/voice-terminal/secrets/minimax.env",
+        "sessionId": "REPLACE_ME_SESSION_B"
+      },
+      "/workspace/role-c": {
+        "role": "角色C",
+        "provider": "qwen",
+        "model": "qwen3-tts-flash",
+        "voice": "Cherry",
+        "envFile": "/root/workspace/tools/voice-terminal/secrets/dashscope.env",
+        "sessionId": "REPLACE_ME_SESSION_C"
+      }
+    }
+  },
+  "roleFaces": {
+    "enabled": false,
+    "safeTiming": true
+  },
+  "faceByText": true
+}
