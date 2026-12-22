@@ -441,7 +441,7 @@ StackChan 和 2.16 的刷机步骤都已按 Windows 实测补全，分别见 [do
 
 - 本仓库自有代码以 **MIT License** 发布（见 [LICENSE](LICENSE)）。
 - `src/stackchan_mcp/` 中修改自 [kisaragi-mochi/stackchan-mcp](https://github.com/kisaragi-mochi/stackchan-mcp) 的文件保留其 MIT 许可与版权声明；上游项目还包含 GPL-3.0 的 SCServo 舵机 SDK（本仓库未包含固件二进制/SDK，如分发固件请遵循其许可证）。
-- 2.16 语音网关来自 [airem2024/voice-terminal](https://github.com/airem2024/voice-terminal)；**上游没有 LICENSE 文件**，本仓库不复制上游完整源码，只提供补丁和新增文件，详见 [licenses/voice-terminal-NOTICE.md](licenses/voice-terminal-NOTICE.md)。使用前请自行获取上游并遵守其条款。
+- 2.16 语音网关来自 [airem2024/voice-terminal](https://github.com/airem2024/voice-terminal)；上游已采用 **MIT License**（`Copyright (c) 2026 airem2024`），作者也在 [issue #1](https://github.com/airem2024/voice-terminal/issues/1) 同意本仓库保留补丁和适配文件。本仓库不复制上游完整源码，只提供补丁和新增文件，详见 [licenses/voice-terminal-NOTICE.md](licenses/voice-terminal-NOTICE.md) 和 [licenses/voice-terminal-LICENSE.txt](licenses/voice-terminal-LICENSE.txt)。
 - xiaozhi-esp32、DeepSeek Harness、M5Stack StackChan 及相关 TTS/ASR 服务归各自作者/厂商所有。
 
 ---

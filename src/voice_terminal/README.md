@@ -4,7 +4,7 @@
 
 - 上游：<https://github.com/airem2024/voice-terminal>（常用提交 `96b1617`）
 - 补丁：`patches/voice-terminal-dsh-216.patch`（仓库根目录 `patches/` 下）
-- 许可：上游当前没有 `LICENSE` 文件；本仓库不打包上游完整源码，详见 [licenses/voice-terminal-NOTICE.md](../../licenses/voice-terminal-NOTICE.md)
+- 许可：上游已采用 MIT License，作者也同意保留本仓库的补丁和适配文件；本仓库不打包上游完整源码，详见 [licenses/voice-terminal-NOTICE.md](../../licenses/voice-terminal-NOTICE.md) 和 [上游许可证原文](../../licenses/voice-terminal-LICENSE.txt)
 
 ## 里面有什么
 
