@@ -32,7 +32,7 @@
 
 ```json
 {
-  "enabled": true,
+  "enabled": false,
   "sessionId": null,
   "workspace": null,
   "role": null,
@@ -40,6 +40,7 @@
 }
 ```
 
+- 初始示例是 `enabled: false`、`sessionId: null`：先在 DSH 里选好/对齐目标角色对话，再打开「机器人接管」，避免空会话得到 `no-current-session`；
 - 插件在用户打开某个对话（发送消息、状态条挂载/点击）时，把当前 `sessionId` 写入状态文件；
 - 当前聊天属于某个角色工作区时，`role` 为对应角色；普通工作区时 `role` 为 `null`；
 - 关闭接管胶囊：`enabled=false`，所有角色工作区的 `mcp__stackchan__*` 工具调用被守卫拒绝；普通工作区不受守卫限制（作者环境里 `/root/workspace` 是管理会话）；

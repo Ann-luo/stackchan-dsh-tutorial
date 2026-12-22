@@ -21,8 +21,17 @@
           STACKCHAN_TOKEN: "${credential:STACKCHAN_TOKEN}"
 
           # Host IP reachable from the robot (2.4 GHz LAN or phone hotspot).
+          # Keep these three host references on the same IP when the hotspot/LAN
+          # subnet changes: STACKCHAN_LOCAL_OTA_HOST, STACKCHAN_AUDIO_HOOK_URL,
+          # and STACKCHAN_AUTO_VOICE_HOST.
           STACKCHAN_LOCAL_OTA_HOST: "192.168.1.100"
           STACKCHAN_LOCAL_OTA_PORT: "8767"
+
+          # Gateway WS (8765) / capture HTTP (8766) bind address. Default when
+          # unset is 0.0.0.0 (all IPv4 interfaces). Set it to the hotspot/LAN IP
+          # if the phone has other networks you do not want to listen on.
+          # Do not port-forward these ports to the internet.
+          # HOST: "0.0.0.0"
 
           # Robot head safety limits are enforced in code; this env just
           # triggers MCP reload in the author's setup (optional).
@@ -38,6 +47,11 @@
 
           # --- Audio hook and voice service --------------------------------
           STACKCHAN_AUDIO_HOOK_URL: "http://192.168.1.100:8768/voice"
+          # The voice service bind address/port. MUST be a local address (or
+          # 0.0.0.0) and MUST match the host in STACKCHAN_AUDIO_HOOK_URL above;
+          # otherwise auto_voice.py cannot start or the gateway cannot reach it.
+          STACKCHAN_AUTO_VOICE_HOST: "192.168.1.100"
+          STACKCHAN_AUTO_VOICE_PORT: "8768"
           STACKCHAN_AUTO_VOICE_AUTOSTART: "1"
           STACKCHAN_AUTO_VOICE_SCRIPT: /root/workspace/tools/stackchan-mcp/auto_voice.py
           STACKCHAN_AUTO_VOICE_LOG: /root/workspace/tools/stackchan-mcp/logs/auto-voice.log
@@ -51,11 +65,18 @@
           STACKCHAN_AUTO_VOICE_STATE: /root/workspace/tools/stackchan-mcp/voice_state.json
           STACKCHAN_AUTO_TAKEOVER_POLICY: /root/workspace/tools/stackchan-mcp/takeover_policy.json
           STACKCHAN_NOTIFY_CONFIG: /root/workspace/tools/stackchan-mcp/notify.yml
+          # JSONL file written by the gateway touch bridge; must equal the
+          # `jsonl.path` in notify.yml and the file auto_voice.py tails.
+          STACKCHAN_TOUCH_EVENTS_FILE: /root/workspace/tools/stackchan-mcp/logs/touch-events.jsonl
 
           # Local DSH voice bridge plugin (see src/dsh-voice-bridge).
           # The route prefix must match the bridge's ROUTE_PREFIX.
           STACKCHAN_AUTO_DSH_URL: "http://127.0.0.1:3080/dsh-voice-bridge-example/say"
           STACKCHAN_AUTO_DSH_SESSIONS_URL: "http://127.0.0.1:3080/dsh-voice-bridge-example/sessions"
+          # This is the DSH VOICE BRIDGE token (different from the StackChan
+          # gateway token above). It must point to the exact same 0600 file the
+          # dsh-voice-bridge plugin reads: by default <plugin-dir>/.token, or
+          # the path set in DSH_VOICE_BRIDGE_TOKEN_FILE (set it for both sides).
           STACKCHAN_AUTO_DSH_TOKEN_FILE: /root/workspace/tools/dsh-voice-bridge/.token
 
           # --- Continuous listening / VAD (tuning file overrides these) ----

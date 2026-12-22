@@ -12,8 +12,11 @@ Routes (all bound to the DSH local Web server):
 | GET | `/dsh-voice-bridge-example/sessions` | session metadata (no chat content) |
 | POST | `/dsh-voice-bridge-example/say` | `{sessionId, text, timeoutMs?}` → `{ok, reply, ...}` |
 
-Authentication: `x-voice-bridge-token` header must match the token in
-`your-local-token-file` (placeholder path `.token`, 0600, never committed).
+Authentication: `x-voice-bridge-token` header must match the token from
+`DSH_VOICE_BRIDGE_TOKEN` (env) or the file at `DSH_VOICE_BRIDGE_TOKEN_FILE`
+(default: `.token` next to this plugin, 0600, never committed). The StackChan
+`auto_voice.py` setting `STACKCHAN_AUTO_DSH_TOKEN_FILE` must point to that same
+file; this is a separate credential from the StackChan gateway `token` file.
 
 Before use, change `ROUTE_PREFIX` in `index.js` to a random string and keep
 `auto_voice.py`'s `STACKCHAN_AUTO_DSH_URL` /

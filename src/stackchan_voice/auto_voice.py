@@ -23,6 +23,8 @@ import logging
 import os
 import re
 import signal
+import socket
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -79,6 +81,39 @@ DEFAULT_ROLE_ROUTES = {
     "/workspace/role-b": {"role": "角色B", "engine": "minimax"},
     "/workspace/role-c": {"role": "角色C", "engine": "qwen"},
 }
+
+
+def _local_ipv4_addresses() -> set[str]:
+    """Best-effort local IPv4 addresses, used only for bind-address diagnostics."""
+    addresses = {"127.0.0.1"}
+    try:
+        proc = subprocess.run(
+            ["hostname", "-I"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        for item in proc.stdout.split():
+            if "." in item and not item.startswith("127."):
+                addresses.add(item)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            addresses.add(sock.getsockname()[0])
+    except OSError:
+        pass
+    return addresses
+
+
+def _is_local_bind_host(host: str) -> bool:
+    if host in {"0.0.0.0", "::", "localhost"}:
+        return True
+    return host in _local_ipv4_addresses()
+
+
 DEFAULT_SYSTEM_PROMPT = (
     "你是一台放在桌上的小机器人，正在通过语音和人聊天。"
     "回答要自然、简短、口语化，通常一到两句话；"
@@ -1844,6 +1879,15 @@ async def _serve() -> None:
         port = int(port_raw)
     except ValueError:
         raise SystemExit(f"invalid STACKCHAN_AUTO_VOICE_PORT={port_raw!r}")
+    if not _is_local_bind_host(host):
+        local = ", ".join(sorted(_local_ipv4_addresses())) or "unknown"
+        logger.error(
+            "STACKCHAN_AUTO_VOICE_HOST=%s is not a local IPv4 address (local: %s). "
+            "Set it to this host's hotspot/LAN IP or 0.0.0.0, and keep "
+            "STACKCHAN_AUDIO_HOOK_URL / STACKCHAN_LOCAL_OTA_HOST on the same IP.",
+            host,
+            local,
+        )
     token = _read_token()
     if not token:
         raise SystemExit("auto voice: no STACKCHAN token configured")
@@ -1870,7 +1914,11 @@ async def _serve() -> None:
             "auto voice: backend=dsh requires STACKCHAN_AUTO_DSH_SESSION or takeover state"
         )
     if (backend == BACKEND_DSH or takeover_active) and not _dsh_token():
-        raise SystemExit("auto voice: missing DSH voice bridge token")
+        raise SystemExit(
+            "auto voice: missing DSH voice bridge token "
+            "(check STACKCHAN_AUTO_DSH_TOKEN_FILE or STACKCHAN_AUTO_DSH_TOKEN; "
+            "this is the dsh-voice-bridge token, not the StackChan gateway token)"
+        )
 
     app = create_app(token)
     runner = web.AppRunner(app)
@@ -1882,8 +1930,13 @@ async def _serve() -> None:
             await site.start()
             break
         except OSError as exc:
-            logger.warning(
-                "could not bind %s:%d (%s); retrying in 15s", host, port, exc
+            logger.error(
+                "could not bind STACKCHAN_AUTO_VOICE_HOST=%s:%d (%s). "
+                "Use a local address or 0.0.0.0 and make it match "
+                "STACKCHAN_AUDIO_HOOK_URL; retrying in 15s",
+                host,
+                port,
+                exc,
             )
             await asyncio.sleep(15)
 

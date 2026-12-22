@@ -11,8 +11,20 @@ remote_control.json
 remote_lease.json
 assets216/
 logs/
+captures/
 *.log
 *.jsonl
+
+# local runtime state / local config variants / backups
+avatar_roles.json
+avatar_state.json
+takeover_policy.json
+*.bak
+*.tmp
+.env
+.env.*
+config/*.local.*
+config.local.*
 
 # Python / Node
 __pycache__/

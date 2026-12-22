@@ -51,7 +51,16 @@
 
 目标固件来自上游项目：<https://github.com/kisaragi-mochi/stackchan-mcp>（`firmware/` 目录，基于 xiaozhi-esp32）。本文实测版本为 `firmware-v1.18.0` 的 `merged-binary.bin`（9,981,049 字节；SHA256 `6729af001514adf287c53586a8d25c5f716123f2be89f40f67981fea1204a0eb`，以 release 页为准）。
 
-- [ ] 确认备份已完成。擦除会清掉 NVS 和 Wi-Fi 配置：
+**擦除前最后确认（任一项不符就停手，不要往下执行）：**
+
+- [ ] 板型：`flash_id` 确认是 ESP32-S3、16MB Flash；设备确实是 M5Stack StackChan（CoreS3 / 16MB / 8MB PSRAM），不是其他开发板；
+- [ ] 备份：已有**独立保存**的整片备份，复核大小正好 16,777,216 字节并记下 SHA256；另有一份离线副本；
+- [ ] 下载校验：目标固件来自官方 release，**下载后的文件 SHA256** 与 release 页一致（下面的 9,981,049 字节 / `6729af…` 是作者当时的记录，以 release 页为准）；
+- [ ] 供电：USB 线能稳定传输且不会中途松脱；电脑不会在刷写时休眠/断 USB；串口没有被其他程序占用；
+- [ ] Secure Boot / Flash 加密未开启；没有混用其他板子的固件；
+- [ ] 清楚擦除会清掉 NVS 和 Wi-Fi 配置：本地 OTA、WebSocket、热点凭据都要在刷完后重新配。
+
+全部确认后，才执行擦除（下面命令会清掉 NVS 和 Wi-Fi 配置）：
 
   ```powershell
   py -m esptool --chip esp32s3 --port <PORT> -b 460800 erase_flash
@@ -63,7 +72,7 @@
   py -m esptool --chip esp32s3 --port <PORT> -b 460800 write_flash 0x0 merged-binary.bin
   ```
 
-  成功后应显示 `Hash of data verified`。
+  成功后应显示 `Hash of data verified`。这是 esptool 对**写入内容**的校验，不能替代上面下载前的 SHA256 核对，也不等于启动/配网成功。
 
 - [ ] 不要开启 Secure Boot / Flash 加密；不要用其他板子的固件。
 - [ ] `xiaozhi.bin` 写 `0x20000` 是保留 NVS 的 app-only 更新，不是首次整包。第一次不要混用。

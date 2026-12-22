@@ -2,6 +2,12 @@
 
 这是一个“折腾记录 + 可照着做”的开源仓库：把 M5Stack 的 StackChan（CoreS3）和微雪的 2.16 随身语音板接到手机上的 DeepSeek Harness（DSH），让它们成为当前对话角色的**耳朵和嘴**。**两块设备是独立的**：下面先是 StackChan 的主教程，2.16 语音板篇在 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)，可选联动在 [docs/2.16-REMOTE-CONTROL.md](docs/2.16-REMOTE-CONTROL.md)。
 
+**先选阅读路线：**
+
+- **只玩 StackChan 机器人**：读本文件的 StackChan 部分（准备 → 刷机 → 5.2–5.7 → 使用）。不需要安装 2.16 的 `local-voice-board` / `local-voice-gateway`。
+- **只玩 2.16 语音板**：不需要 StackChan 硬件，也不刷 StackChan 固件，`stackchan-mcp` 网关 / `auto_voice.py` 这组（5.2/5.3/5.6/5.7）可以跳过；装 `dsh-voice-bridge`（5.4A）、`local-stackchan-takeover`（5.4B，没有机器人也装，它负责记录当前对话），再装 2.16 用的 `local-voice-board` / `local-voice-gateway`，然后跟 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md) 走。
+- **两块设备都玩**：先把任意一块单独跑通，再加 5.8（2.16 语音板）和 5.9（2.16 遥控 StackChan）；两台设备的 8765/8768 与 8791 互不占端口。
+
 **StackChan 部分支持：**
 
 - 点击屏幕说一句 → 语音识别 → 当前角色回复 → 用该角色自己的 TTS 声音播放；
@@ -100,16 +106,18 @@
 └────────────────────┘
 ```
 
-**端口约定（可在配置中修改）：**
+**端口、调用方、绑定地址与凭据（可在配置中修改）：**
 
-| 端口 | 用途 |
-|---|---|
-| 8765 | StackChan 设备 WebSocket 网关（`ws://<HOST>:8765/`） |
-| 8766 | 网关 HTTP：设备录音上传/音频 hook、TTS PCM 播放（`/pcm`）、连续听采集（`/hands_free_listen`） |
-| 8767 | 本地 OTA 服务（设备 OTA 地址 `http://<HOST>:8767/xiaozhi/ota/`） |
-| 8768 | `auto_voice.py` 语音服务（`/voice`、`/speak`、`/hands_free/start|stop`、`/health`） |
-| 8791 | 2.16 语音板 `voice-terminal` 网关（WebSocket + 本机 OTA/资源，详见 [docs/2.16-VOICE-BOARD.md](docs/2.16-VOICE-BOARD.md)） |
-| 3080 | 本仓库示例的 DSH 本机 Web/语音桥地址（按你的环境；桥路由如 `/dsh-voice-bridge-example`） |
+| 端口 | 谁来连 | 默认绑定 | 凭据与说明 |
+|---|---|---|---|
+| 8765 | StackChan 设备 ↔ stackchan-mcp 网关 | `HOST`，默认 `0.0.0.0`（所有本地 IPv4 接口） | 设备侧 Gateway Token = 主机 `STACKCHAN_TOKEN`（或 `BEARER_TOKEN`）；只给设备连 |
+| 8766 | 设备录音上传 `/capture`、`auto_voice` 回放 `/pcm`、头像推送、连续听采集 `/hands_free_listen` | 同 `HOST`（默认 `0.0.0.0`） | capture 用 `VISION_TOKEN`，未设时回退 `STACKCHAN_TOKEN`；`/pcm` 用 `STACKCHAN_PCM_TOKEN`，未设时回退 `STACKCHAN_TOKEN` |
+| 8767 | StackChan 设备拉本地 OTA | **只绑** `STACKCHAN_LOCAL_OTA_HOST`（未设则关闭） | 无鉴权的最小 OTA 响应；只在可信热点/局域网使用，禁止公网映射；不用就别设这个变量 |
+| 8768 | 网关 / `auto_voice.py` 子进程；设备音频 hook 回调 | `STACKCHAN_AUTO_VOICE_HOST`（模板示例 `192.168.1.100`，换网段时必须改） | 语音接口用 StackChan 网关 token；`/health` 带诊断状态。必须和 `STACKCHAN_AUDIO_HOOK_URL` 的主机一致 |
+| 8791 | 2.16 语音板 ↔ `voice-terminal` | `config.json` 的 `bindHost`（示例 `0.0.0.0`） | `boardToken`；只在可信 LAN/热点 |
+| 3080 | `auto_voice.py` / `voice-terminal` → DSH 本机 Web 语音桥 | DSH Web 本机 `127.0.0.1` | `x-voice-bridge-token`（语音桥 `.token`，和 StackChan 网关 token 不是同一个） |
+
+> `0.0.0.0` 只是“监听本机所有 IPv4 接口”，不等于公网可达；但如果你做了端口映射，或在不可信网络里使用，就会被其他设备访问。尽量把 `HOST` / `STACKCHAN_AUTO_VOICE_HOST` 限定到热点或局域网地址，至少不要把这些端口转发到公网。
 
 **身份与路由：**
 
@@ -158,7 +166,7 @@ config/
   hands_free_tuning.json         连续听 VAD 参数
   voice_terminal.example.json    2.16 voice-terminal 配置示例（含 DSH/角色路由）
 src/
-  stackchan_mcp/                 需要覆盖进 stackchan-mcp venv 的 13 个修改文件
+  stackchan_mcp/                 需要覆盖进 stackchan-mcp venv 的 14 个修改文件
   stackchan_voice/               语音服务、TTS 适配、连续听网关、头像生成模板、自检（脱敏）
   stackchan_voice/tests/         离线测试
   dsh-voice-bridge/              DSH 语音桥插件（Cordis）
@@ -182,6 +190,7 @@ patches/
 完整命令、校验、本地 OTA 和失败恢复见 [docs/FLASHING.md](docs/FLASHING.md)。最少记住这几点：
 
 - 设备：M5Stack StackChan（CoreS3、ESP32-S3R8、16MB Flash、8MB PSRAM）；
+- **擦除前必须过一遍集中停止条件**：板型/容量、独立备份与大小、固件下载 SHA256、稳定供电、串口占用、Secure Boot/加密状态——任一项不符就停止；详见 [docs/FLASHING.md](docs/FLASHING.md) 第 3 节；
 - 目标固件：`kisaragi-mochi/stackchan-mcp` 的 `firmware-v1.18.0`（基于 xiaozhi 2.2.6）；先核对 release 页的文件名和 SHA256，第一次整包只用 `merged-binary.bin` 写 `0x0`；
 - 刷机前**必须完整备份 16MB 原厂 Flash**，确认大小 `16,777,216` 字节并记下校验值；**不要先擦除再备份**；
 - 确认未开启 Secure Boot / Flash 加密；不要开启；
@@ -202,42 +211,62 @@ python3 -m venv venv
 venv/bin/pip install -U pip
 venv/bin/pip install "stackchan-mcp==0.21.0"
 
-# 2) 覆盖本仓库提供的 13 个修改文件
-#    路径以实际 venv 的 site-packages 为准（下面是 Python 3.12 示例）
-SITE="/root/workspace/tools/stackchan-mcp/venv/lib/python3.12/site-packages/stackchan_mcp"
+# 2) 覆盖本仓库提供的 14 个修改文件
+#    用 venv 里的 Python 推导实际 site-packages 路径，不要手写版本号
+SITE="$(/root/workspace/tools/stackchan-mcp/venv/bin/python -c 'import sysconfig; from pathlib import Path; print(Path(sysconfig.get_paths()["purelib"]) / "stackchan_mcp")')"
 cp -r /path/to/repo/src/stackchan_mcp/. "$SITE"/
 
 # 3) 系统依赖（语音编解码）
 #    Debian/Ubuntu 需要 libopus0；若你的环境已装可跳过
 sudo apt-get update && sudo apt-get install -y libopus0
 
-# 4) 放入语音服务与工具文件
+# 4) 放入语音服务、摸头事件配置与工具文件
 cp /path/to/repo/src/stackchan_voice/*.py /root/workspace/tools/stackchan-mcp/
 cp /path/to/repo/src/stackchan_voice/hands_free_tuning.json /root/workspace/tools/stackchan-mcp/
+cp /path/to/repo/config/notify.example.yml /root/workspace/tools/stackchan-mcp/notify.yml
+# 把 notify.yml 里的 jsonl.path 改成和 .env/配置里的 STACKCHAN_TOUCH_EVENTS_FILE 同一个绝对路径
+
+# 5) 语音离线测试（selfcheck 会从这里运行）
 mkdir -p /root/workspace/tools/stackchan-mcp/logs
+mkdir -p /root/workspace/tools/stackchan-mcp/tests
+cp /path/to/repo/src/stackchan_voice/tests/*.py /root/workspace/tools/stackchan-mcp/tests/
 ```
 
 > **升级注意**：重新 `pip install` / 升级 `stackchan-mcp` 会覆盖 `site-packages` 里的修改文件。升级前先备份、对照 `src/stackchan_mcp/` 重贴，并运行自检。本项目写于 `stackchan-mcp 0.21.0`。
+
+测试文件对应关系（只复制顶层脚本会漏掉测试，自检会报 SKIP/缺失）：
+
+| 仓库里的测试 | 放到哪里 | 谁运行 |
+|---|---|---|
+| `src/stackchan_voice/tests/*.py` | `<stackchan-mcp>/tests/` | `selfcheck.py` |
+| `src/local-stackchan-takeover/tests/typed_hands_free_plugin_test.mjs` | 插件安装目录的 `tests/`（或复制到 `<stackchan-mcp>/tests/`） | `selfcheck.py` |
+| `src/voice_terminal/tests/*.mjs`、`src/dsh-voice-bridge/test-bridge.mjs` | 各自插件/网关目录，随 2.16 安装 | 手动运行（2.16 篇） |
 
 ### 5.3 配置 DSH MCP 与语音服务
 
 1. 复制 `config/cordis.patch.example.yml` 中 `mcp-stackchan` 的 `env` 到你的 DSH profile 的 `cordis.patch.yml`，替换：
    - `${credential:...}` 为你自己的凭据引用，或改成明确的环境变量；
    - `/root/workspace/...` 为你的实际路径；
-   - `192.168.1.100` 为你的主机 IP（手机热点/局域网地址）；
+   - `192.168.1.100` 为你的主机 IP（手机热点/局域网地址），并且 **`STACKCHAN_LOCAL_OTA_HOST`、`STACKCHAN_AUDIO_HOOK_URL`、`STACKCHAN_AUTO_VOICE_HOST` 三处主机必须是同一个本机地址**；换网段时三处一起改，否则语音服务可能绑定失败、机器人也连不回本地 OTA；
+   - `STACKCHAN_AUTO_VOICE_HOST` 还可以设为 `0.0.0.0` 监听所有接口（注意别暴露到公网）；`STACKCHAN_AUTO_VOICE_PORT` 默认 8768；
    - `STACKCHAN_AUTO_DSH_SESSION` 为你的角色会话 ID（旧版 env 兜底；接管开启后通常由状态文件动态路由）。
-2. 准备 token 文件（权限 0600）：`/root/workspace/tools/stackchan-mcp/token`，内容与机器人配置里的网关 token 一致；不要把真实 token 提交到 Git。
+2. 准备 **StackChan 网关 token** 文件（权限 0600）：`/root/workspace/tools/stackchan-mcp/token`，内容与机器人配置里的网关 token 一致；不要把真实 token 提交到 Git。注意它和语音桥 token（5.4A）是两套不同的凭据。
 3. ASR/TTS Key 放本地 secrets 文件或使用 `${credential:...}` 引用；示例配置中只出现占位符。
 4. 确认 `STACKCHAN_AUTO_VOICE_AUTOSTART=1`，这样网关启动时会自动拉起 `auto_voice.py`。
+5. 确认 `STACKCHAN_NOTIFY_CONFIG` 指向的 `notify.yml` 已按 5.2 复制，且其中的 `jsonl.path` 与 `STACKCHAN_TOUCH_EVENTS_FILE` 是同一个路径；不启用摸头事件时可以不配这两项，自检会把该项标为 SKIP。
 
-启动 DSH 后，网关应监听 `0.0.0.0:8765`，设备重连；`get_status` 应返回 `connected: true`，工具数量约 49（加上自定义工具）。
+启动 DSH 后，网关默认监听 `0.0.0.0:8765`（`HOST` 没改时），设备重连；`get_status` 应返回 `connected: true`，工具数量约 49（加上自定义工具）。
 
 ### 5.4 安装两个 DSH 插件
 
 **A. `dsh-voice-bridge`（Cordis 插件，本地语音桥）**
 
-- 源码在 `src/dsh-voice-bridge/`；它把 `/dsh-voice-bridge-example/{ping,sessions,say}` 注册到 DSH 本机 Web 服务（仅监听 127.0.0.1），使用 `.token` 做 `x-voice-bridge-token` 校验。
-- 按你的 DSH 版本的本地插件安装方式加载；确保 `auto_voice.py` 的 `STACKCHAN_AUTO_DSH_URL` / `STACKCHAN_AUTO_DSH_TOKEN_FILE` 指向它，并把路由前缀从示例 `dsh-voice-bridge-example` 换成你自己随机字符串（两处要一致）。
+- 源码在 `src/dsh-voice-bridge/`；它把 `/dsh-voice-bridge-example/{ping,sessions,say}` 注册到 DSH 本机 Web 服务（仅监听 127.0.0.1），使用 `x-voice-bridge-token` 请求头校验。
+- 按你的 DSH 版本的本地插件安装方式加载（`src/dsh-voice-bridge/package.json` 是 Cordis 插件）；加载/重启后先验证：用插件 token 请求 `GET http://127.0.0.1:3080/<你的前缀>/ping`，应返回 `{"ok":true}`；应能在 DSH 日志/插件列表里看到 `dsh-voice-bridge` 已加载。返回 404 说明路由没注册/前缀不一致，403 说明 token 不对。
+- **两套凭据要分开**（见 5.3 第 2 步）：
+  - StackChan 网关 token：`<stackchan-mcp>/token`（0600），给 ESP32 设备、网关和 audio hook 用；
+  - 语音桥 token：插件首次运行会在**插件自己的目录**生成 `.token`（0600），也可用 `DSH_VOICE_BRIDGE_TOKEN_FILE` 指定；`auto_voice.py` 的 `STACKCHAN_AUTO_DSH_TOKEN_FILE`（或 `STACKCHAN_AUTO_DSH_TOKEN`）必须读到同一个值。不要把网关 token 填到这里，也不要提交任何 token 文件。
+- 把路由前缀从示例 `dsh-voice-bridge-example` 换成你自己随机字符串：改 `src/dsh-voice-bridge/index.js` 的 `ROUTE_PREFIX`，并同步 `STACKCHAN_AUTO_DSH_URL`、`STACKCHAN_AUTO_DSH_SESSIONS_URL`（2.16 还要改 `config.json` 的 `dshBridgePrefix`）。
 
 **B. `local-stackchan-takeover`（DSH Go 原生插件，接管开关与工具守卫）**
 
@@ -259,8 +288,11 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 ### 5.5 配置角色与音色
 
 1. 复制 `config/takeover_policy.example.json` 为 `tools/stackchan-mcp/takeover_policy.json`，将工作区路径、角色名、TTS 引擎替换为你自己的设置；
-2. 复制 `config/voice_state.example.json` 为 `tools/stackchan-mcp/voice_state.json`（或交给插件初始化），保持字段：
-   `enabled`、`sessionId`、`workspace`、`role`；
+2. 复制 `config/voice_state.example.json` 为 `tools/stackchan-mcp/voice_state.json`（或交给插件初始化），保持字段 `enabled`、`sessionId`、`workspace`、`role`。示例默认 **`enabled: false`、`sessionId: null`**——先不要直接开：
+   - 第一步：在 DSH 里打开目标角色的对话，确认插件已对齐/绑定当前会话（`voice_state.json` 里出现 `sessionId` 和对应 `workspace`/`role`）；
+   - 第二步：再打开「机器人接管」开关（`enabled: true`）；
+   - 第三步：让机器人复述/查看 `get_status` 或看状态条，确认当前目标会话就是你要的角色；空会话会得到 `no-current-session`，不会发到别的角色；
+   - 如果没有绑定就开启，自检会提示 `voice state session binding` 待处理。
 3. 在 `auto_voice.py` 支持的后端中选择 ASR/TTS（DeepSeek / MiniMax / MOSS / Qwen 等），把对应 API Key 写入本地 secrets 文件或 env；
 4. 如果用 MOSS，设置 `STACKCHAN_AUTO_MOSS_VOICE=<你的 MOSS 音色 ID>`；仓库不提供真实音色 ID，示例策略里的 `moss` 只是引擎示例；
 5. 每个角色一个 DSH 会话；TTS 引擎按角色映射（示例策略中的 `engine` 字段）；
@@ -270,13 +302,13 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 
 ### 5.6 启动与自检
 
-- 启动 DSH 引擎后，`auto_voice.py` 由网关自动拉起；检查 `GET http://<HOST>:8768/health` 返回 `ok: true`。
-- 运行自检（需先按你的路径改好自检脚本中的占位符）：
+- 启动 DSH 引擎后，`auto_voice.py` 由网关自动拉起；检查 `GET http://<HOST>:8768/health` 返回 `ok: true`（`<HOST>` 取 `STACKCHAN_AUTO_VOICE_HOST` 的实际监听地址；若设为 `0.0.0.0`，本机可用 `127.0.0.1:8768`，见 `STACKCHAN_AUDIO_HOOK_URL` 的主机）。
+- 运行自检（自检默认从脚本所在目录和当前解释器推导路径，也可以用 `STACKCHAN_SELFCHECK_BASE`、`STACKCHAN_SELFCHECK_PLUGIN`、`STACKCHAN_SELFCHECK_PROFILE`、`STACKCHAN_SELFCHECK_SITE`、`STACKCHAN_SELFCHECK_HEALTH_URL` 覆盖）：
   ```bash
   cd /root/workspace/tools/stackchan-mcp
   venv/bin/python selfcheck.py
   ```
-  期望全部 PASS。`selfcheck.py` 会检查补丁、进程、健康接口、插件版本与离线测试。
+  期望全部 PASS（不适用项显示 SKIP 并计数）。`selfcheck.py` 会检查补丁、进程、健康接口、插件版本与离线测试；语音桥 token 文件只报告“是否可读”，不打印内容；会话只显示是否已绑定，不打印真实 session ID。
 - 在 DSH 当前角色对话里打开「机器人接管」，状态条应显示 `机器人接管：开 · 角色名`。
 
 ### 5.7 多角色头像自动切换（可选）
@@ -354,6 +386,7 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 - 连续听等待设备音频超过 `stall_s`（默认 2 秒）时不再结束主动听：`auto_voice.py` 从 0.8 秒起指数退避（约 2 秒封顶）重试；stall 收尾不发 `listen.stop`，设备保持 listening。网关会忽略自己的 `listen.stop` 回显（少于 2 帧）和固件 listening 30 秒超时，只有正常收帧时的设备 `listen.stop` 才算点屏抢占。
 - 长回复保护：`/pcm` 返回只代表音频帧已发完，设备可能还在播放；固件在开始新的聆听时清空解码队列，所以 `auto_voice.py` 在短回复后保持 0.6 秒间隔，回复长于 4 秒时按音频时长每多 1 秒多等 0.4 秒、最多 3.0 秒（13 秒回复约等 3.6 秒）。
 - **Wi‑Fi 省电**：设备 `max_modem` 省电会造成约 800ms TCP 抖动，是长回复断续/0 帧卡顿的主要原因；播放和主动听期间会临时用设备工具 `self.wifi.set_power_save none`，主动听整段会话通过 `POST /hands_free_wifi_hold` 保持关闭（后台异步请求、失败自动重试，不阻塞开麦；开启主动听不再干等约 3 秒），结束显式恢复 `max_modem`。2026-12-19 真机复测：107 字长回复 17.28 秒/288 帧全部发完，无 stall/409/device-stop，结束后日志 `wifi-ps-hold-release current=max_modem`。
+- **连续听持续多久、怎么停、什么时候自己停**：连续听没有“总时长上限”，会一直循环到退出条件成立；单轮录音受 `wait_ms`（默认 12 秒）和 `max_speech_ms`（默认 25 秒）限制，说完/超时后进入下一轮。当前状态可看 `GET /health` 的 `hands_free`（`armed`、`engaged`、`status`：`listening` / `recognizing` / `thinking` / `stopped` 等）或 `auto-voice.log`。自动退出的条件：语音/打字说「关闭主动听」；当前 DSH 对话不再是角色或切换了会话；监听中点屏/别的录音抢占麦克风；打开 2.16 遥控（StackChan 静音、停止主动听）。**网络异常**：单次监听请求失败会每秒重试，设备音频 stall 会按约 0.8→2 秒退避重试、没有次数上限，所以断网时它可能仍显示 `armed/listening` 并持续等待，不会自动退出；这时请手动停止。**人工停止**：监听中按一下屏幕、说/打字「关闭主动听」，或调用 `/hands_free/stop`；最稳妥的兜底仍是设备端物理断开/断电。断网重连与长时间连续运行未做实机长测。
 - 仍存在的小毛病：说话中途停顿超过 0.9 秒可能提前收尾；长回复偶发轻微断续/杂音（作者 17 秒长回复实测有一点，帧都发完、TTS 源无明显断点；可能是推流开头没有预缓冲或音量 100 小喇叭失真，当前未改，可先降音量试或加 0.3–0.5 秒预缓冲）；若设备端仍偶发断音/0 帧，需要抓固件串口日志或改固件。想改停顿可先把 `silence_ms` 调到 1200–1500 试；见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 
 ### 6.3 摸头与主动开口
@@ -386,6 +419,7 @@ dsh plugin --profile web add /path/to/repo/src/local-stackchan-takeover
 
 - 语音会送到 ASR 云服务，回复会送到 TTS 云服务；确认你接受哪些供应商、费用和隐私条款；
 - API Key、token、会话 ID、热点信息不要提交到 Git；仓库所有示例都是占位符；
+- 分享排错输出前先脱敏：`auto-voice.log`、`takeover.log`、`/health` 和自检输出可能包含角色名、工作区路径、语音桥地址或会话标识（自检默认只显示“是否已绑定”，不打印 session ID）；token 文件只报告是否可读，不要贴内容或截图；
 - 机器人不应放在能录制他人隐私的环境里长期开麦；连续听只在明确开启时工作；
 - 公开部署时给仪表/控制接口加鉴权，别把网关端口暴露到公网；
 - 三个角色共享一台机器人意味着“谁当前接管谁就能听/说”，不要把它当作保密通信设备。

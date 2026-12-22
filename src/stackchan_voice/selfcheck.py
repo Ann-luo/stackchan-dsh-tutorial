@@ -13,17 +13,40 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
-BASE = Path("/root/workspace/tools/stackchan-mcp")
-PLUGIN = Path("/root/.dsh/dsh-go/plugins/local-stackchan-takeover")
-PROFILE = Path("/root/.dsh/profiles/web")
-SITE = BASE / "venv/lib/python3.12/site-packages/stackchan_mcp"
-HEALTH_URL = "http://192.168.1.100:8768/health"
-CHECKER = Path("/root/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs")
+# Derive defaults from this script / the running interpreter, and allow explicit
+# overrides for custom DSH plugin/profile/site-packages locations.
+DSH_HOME = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
+BASE = Path(
+    os.environ.get("STACKCHAN_SELFCHECK_BASE")
+    or Path(__file__).resolve().parent
+)
+PLUGIN = Path(
+    os.environ.get("STACKCHAN_SELFCHECK_PLUGIN")
+    or (DSH_HOME / "dsh-go/plugins/local-stackchan-takeover")
+)
+PROFILE = Path(
+    os.environ.get("STACKCHAN_SELFCHECK_PROFILE")
+    or (DSH_HOME / "profiles/web")
+)
+SITE = Path(
+    os.environ.get("STACKCHAN_SELFCHECK_SITE")
+    or (Path(sysconfig.get_paths()["purelib"]) / "stackchan_mcp")
+)
+SKILLS = Path(os.environ.get("STACKCHAN_SELFCHECK_SKILLS") or (DSH_HOME / "skills"))
+HEALTH_URL = (
+    os.environ.get("STACKCHAN_SELFCHECK_HEALTH_URL")
+    or "http://127.0.0.1:8768/health"
+)
+CHECKER = Path(
+    os.environ.get("STACKCHAN_SELFCHECK_CHECKER")
+    or (SKILLS / "dsh-go-plugin/kit/bin/check.mjs")
+)
 
 results: list[tuple[str, str, str]] = []
 
@@ -41,16 +64,27 @@ def read_json(path: Path):
 
 def configured_health_url() -> str:
     """Follow the voice URL in the StackChan MCP config when the hotspot IP changes."""
-    try:
-        config = (PROFILE / "cordis.patch.yml").read_text(encoding="utf-8")
-    except OSError:
-        return HEALTH_URL
-    match = re.search(r'STACKCHAN_AUDIO_HOOK_URL:\s*"?([^"\s]+)"?', config)
-    if match:
-        hook = match.group(1)
+    hook = profile_value("STACKCHAN_AUDIO_HOOK_URL")
+    if hook:
         if re.match(r"^https?://", hook):
             return re.sub(r"/voice/?$", "/health", hook)
     return HEALTH_URL
+
+
+def profile_config_text() -> str:
+    try:
+        return (PROFILE / "cordis.patch.yml").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def profile_value(key: str) -> str | None:
+    """Read one value from the profile YAML without a YAML dependency."""
+    text = profile_config_text()
+    match = re.search(
+        rf"^\s*{re.escape(key)}:\s*[\"']?([^\"'\n#]+)", text, re.M
+    )
+    return match.group(1).strip() if match else None
 
 
 def main() -> int:
@@ -93,9 +127,22 @@ def main() -> int:
     state = None
     try:
         state = read_json(BASE / "voice_state.json")
+        session_id = state.get("sessionId") if isinstance(state, dict) else None
         ok = isinstance(state, dict) and isinstance(state.get("enabled"), bool)
-        ok = ok and isinstance(state.get("sessionId"), (str, type(None)))
-        report(ok, "voice state", f"enabled={state.get('enabled')} role={state.get('role')} session={state.get('sessionId')}")
+        ok = ok and isinstance(session_id, (str, type(None)))
+        report(
+            ok,
+            "voice state",
+            f"enabled={state.get('enabled')} role={state.get('role')} "
+            f"session_bound={bool(session_id)}",
+        )
+        if ok and state.get("enabled") and not session_id:
+            report(
+                "PENDING",
+                "voice state session binding",
+                "takeover is enabled but sessionId is empty; "
+                "bind a role conversation (or disable takeover)",
+            )
     except Exception as exc:
         report(False, "voice state", str(exc))
 
@@ -121,7 +168,7 @@ def main() -> int:
         plugin_text = (PLUGIN / "lib/index.js").read_text(encoding="utf-8")
         auto_text = (BASE / "auto_voice.py").read_text(encoding="utf-8")
         stdio_text = (SITE / "stdio_server.py").read_text(encoding="utf-8")
-        skill_text = Path("/root/.dsh/skills/stackchan-robot/SKILL.md").read_text(
+        skill_text = (SKILLS / "stackchan-robot/SKILL.md").read_text(
             encoding="utf-8"
         )
         policy_text = (BASE / "takeover_policy.json").read_text(encoding="utf-8")
@@ -140,8 +187,44 @@ def main() -> int:
         report(ok, "role hands_free tool code")
     except Exception as exc:
         report(False, "role hands_free tool code", str(exc))
-    report(Path("/root/.dsh/skills/stackchan-robot/SKILL.md").is_file(), "shared robot skill")
-    report((BASE / "notify.yml").is_file(), "touch notify config")
+    report((SKILLS / "stackchan-robot/SKILL.md").is_file(), "shared robot skill")
+    try:
+        notify_setting = profile_value("STACKCHAN_NOTIFY_CONFIG")
+        notify_path = Path(notify_setting) if notify_setting else (BASE / "notify.yml")
+        if notify_path.is_file():
+            notify_text = notify_path.read_text(encoding="utf-8")
+            path_match = re.search(
+                r"^\s*path:\s*[\"']?([^\"'\n#]+)", notify_text, re.M
+            )
+            notify_jsonl = path_match.group(1).strip() if path_match else ""
+            touch_env = profile_value("STACKCHAN_TOUCH_EVENTS_FILE") or str(
+                BASE / "logs/touch-events.jsonl"
+            )
+            same = bool(notify_jsonl) and (
+                Path(notify_jsonl).expanduser().resolve()
+                == Path(touch_env).expanduser().resolve()
+            )
+            report(
+                same,
+                "touch notify config",
+                "jsonl path matches STACKCHAN_TOUCH_EVENTS_FILE"
+                if same
+                else f"notify jsonl={notify_jsonl!r} vs STACKCHAN_TOUCH_EVENTS_FILE={touch_env!r}",
+            )
+        elif notify_setting:
+            report(
+                False,
+                "touch notify config",
+                f"STACKCHAN_NOTIFY_CONFIG points to a missing file: {notify_path}",
+            )
+        else:
+            report(
+                "SKIP",
+                "touch notify config",
+                "notify.yml not installed; touch events disabled",
+            )
+    except Exception as exc:
+        report(False, "touch notify config", str(exc))
 
     try:
         pkg = read_json(PROFILE / "package.json")
@@ -171,6 +254,34 @@ def main() -> int:
         report(not absent, "stackchan MCP config", "missing: " + ", ".join(absent) if absent else "")
     except Exception as exc:
         report(False, "stackchan MCP config", str(exc))
+
+    try:
+        if profile_value("STACKCHAN_AUTO_DSH_TOKEN"):
+            report(
+                True,
+                "DSH voice bridge token",
+                "provided via env (content hidden)",
+            )
+        else:
+            token_file = profile_value("STACKCHAN_AUTO_DSH_TOKEN_FILE")
+            if not token_file:
+                report(
+                    "SKIP",
+                    "DSH voice bridge token file",
+                    "no STACKCHAN_AUTO_DSH_TOKEN(_FILE) in config",
+                )
+            else:
+                token_path = Path(token_file).expanduser()
+                readable = token_path.is_file() and os.access(token_path, os.R_OK)
+                report(
+                    readable,
+                    "DSH voice bridge token file",
+                    "readable (content hidden)"
+                    if readable
+                    else f"missing or unreadable: {token_path}",
+                )
+    except Exception as exc:
+        report(False, "DSH voice bridge token file", str(exc))
 
     try:
         role_map_path = BASE / "avatar_roles.json"
@@ -211,7 +322,7 @@ def main() -> int:
             else:
                 report(True, "avatar runtime state", "not created yet")
         else:
-            print("SKIP role avatar map checks (avatar_roles.json not present)")
+            report("SKIP", "role avatar map", "avatar_roles.json not present")
     except Exception as exc:
         report(False, "role avatar map + packs", str(exc))
 
@@ -219,8 +330,10 @@ def main() -> int:
         "gateway.py",
         "esp32_client.py",
         "audio_stream.py",
+        "capture_server.py",
         "stdio_server.py",
         "follow_pose_stream.py",
+        "wifi_power_save.py",
         "stt/orchestrator.py",
         "stt/__init__.py",
         "stt/deepseek_asr.py",
@@ -301,7 +414,7 @@ def main() -> int:
         plugin_text = (PLUGIN / "lib/index.js").read_text(encoding="utf-8")
         auto_text = (BASE / "auto_voice.py").read_text(encoding="utf-8")
         stdio_text = (SITE / "stdio_server.py").read_text(encoding="utf-8")
-        skill_text = Path("/root/.dsh/skills/stackchan-robot/SKILL.md").read_text(
+        skill_text = (SKILLS / "stackchan-robot/SKILL.md").read_text(
             encoding="utf-8"
         )
         report(
@@ -488,9 +601,11 @@ def main() -> int:
             except Exception as exc:
                 report(False, "dsh-go plugin checker", str(exc))
     else:
-        print("SKIP dsh-go plugin checker (node or checker missing)")
+        report("SKIP", "dsh-go plugin checker", "node or checker missing")
 
-    typed_test = BASE / "tests/typed_hands_free_plugin_test.mjs"
+    typed_test = PLUGIN / "tests/typed_hands_free_plugin_test.mjs"
+    if not typed_test.is_file():
+        typed_test = BASE / "tests/typed_hands_free_plugin_test.mjs"
     if typed_test.is_file() and shutil.which("node"):
         try:
             proc = subprocess.run(
@@ -505,7 +620,7 @@ def main() -> int:
         except Exception as exc:
             report(False, "takeover plugin tests", str(exc))
     else:
-        print("SKIP takeover plugin tests (node or test file missing)")
+        report("SKIP", "takeover plugin tests", "node or test file missing")
 
     stop_test = BASE / "tests/hands_free_stop_test.py"
     if stop_test.is_file():
@@ -525,7 +640,7 @@ def main() -> int:
         except Exception as exc:
             report(False, "hands-free stop tests", str(exc))
     else:
-        print("SKIP hands-free stop tests (test file missing)")
+        report("SKIP", "hands-free stop tests", "test file missing")
 
     speak_test = BASE / "tests/proactive_speak_test.py"
     if speak_test.is_file():
@@ -545,7 +660,7 @@ def main() -> int:
         except Exception as exc:
             report(False, "proactive speak tests", str(exc))
     else:
-        print("SKIP proactive speak tests (test file missing)")
+        report("SKIP", "proactive speak tests", "test file missing")
 
     remote_test = BASE / "tests/remote_control_test.py"
     if remote_test.is_file():
@@ -565,7 +680,7 @@ def main() -> int:
         except Exception as exc:
             report(False, "2.16 remote mute tests", str(exc))
     else:
-        print("SKIP 2.16 remote mute tests (test file missing)")
+        report("SKIP", "2.16 remote mute tests", "test file missing")
 
     hands_free_tool_test = BASE / "tests/hands_free_tool_test.py"
     if hands_free_tool_test.is_file():
@@ -585,7 +700,7 @@ def main() -> int:
         except Exception as exc:
             report(False, "hands_free tool tests", str(exc))
     else:
-        print("SKIP hands_free tool tests (test file missing)")
+        report("SKIP", "hands_free tool tests", "test file missing")
 
     vad_test = BASE / "tests/vad_tuning_test.py"
     if vad_test.is_file():
@@ -605,7 +720,7 @@ def main() -> int:
         except Exception as exc:
             report(False, "hands-free VAD tests", str(exc))
     else:
-        print("SKIP hands-free VAD tests (test file missing)")
+        report("SKIP", "hands-free VAD tests", "test file missing")
 
     avatar_test = BASE / "tests/avatar_role_switch_test.py"
     if avatar_test.is_file():
@@ -625,11 +740,16 @@ def main() -> int:
         except Exception as exc:
             report(False, "avatar role switch tests", str(exc))
     else:
-        print("SKIP avatar role switch tests (test file missing)")
+        report("SKIP", "avatar role switch tests", "test file missing")
 
     failed = sum(1 for status, _, _ in results if status == "FAIL")
     pending = sum(1 for status, _, _ in results if status == "PENDING")
-    print(f"\n{len(results) - failed - pending} passed, {pending} pending, {failed} failed")
+    skipped = sum(1 for status, _, _ in results if status == "SKIP")
+    passed = len(results) - failed - pending - skipped
+    print(
+        f"\n{passed} passed, {skipped} skipped, "
+        f"{pending} pending, {failed} failed"
+    )
     return 1 if failed else 0
 
 
